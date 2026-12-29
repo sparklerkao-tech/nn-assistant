@@ -1,0 +1,4467 @@
+# -*- coding: utf-8 -*-
+"""雙模式主程式：ATTACKER（主攻打怪）與 LOOTER（輔助撿物），由 settings.json 的 MODE 決定。
+
+打怪與巡邏邏輯全部沿用 qa_runner.py（該檔不需修改）。
+兩種模式遇到驗證視窗都會暫停並發出警報，等人工處理後按 F10 恢復。
+
+python qa_dual.py [--config 設定檔] [--test-climb]
+"""
+
+import argparse
+import copy
+import ctypes
+import fnmatch
+import json
+import logging
+import logging.handlers
+import os
+import queue
+import random
+import socket
+import subprocess
+import sys
+import threading
+import time
+import types
+import uuid
+from contextlib import contextmanager
+from ctypes import wintypes
+from pathlib import Path
+
+# 遇到驗證視窗一律等人工處理，所以不載入自動輸入模組（與 qa_tool.pyw 相同做法）
+sys.modules["captcha_helper"] = types.ModuleType("captcha_helper")
+
+import cv2  # noqa: E402
+import keyboard  # noqa: E402
+import numpy as np  # noqa: E402
+
+import qa_runner as qa  # noqa: E402
+
+log = qa.log
+BASE_DIR = qa.BASE_DIR
+LOG_DIR = BASE_DIR / "logs"
+SETTINGS_FILE = BASE_DIR / "settings.json"
+MAPS_DIR = BASE_DIR / "maps"
+LOG_FILE = LOG_DIR / "run.log"
+RELOAD_FILE = LOG_DIR / "reload.json"
+RELOAD_EXIT_CODE = 75
+
+
+# ---------- 設定檔 ----------
+# 主攻技能欄位與 qa_tool.pyw 共用同一份 settings.json，預設值取自 qa_runner.CONFIG
+PAIRS = (
+    "AREA_SKILL_HOLD", "SIDE_SKILL_HOLD", "PATROL_STEPS_LEFT", "PATROL_STEPS_RIGHT",
+)
+PLAIN = (
+    "BUFF_RECAST_LEAD", "ELITE_CONF_THRESHOLD",
+    "AREA_SKILL_KEY", "SINGLE_SKILL_KEY", "SAVE_ELITE_SAMPLES",
+    "HOTKEY_PAUSE", "HOTKEY_EXIT",
+)
+
+
+def default_settings():
+    cfg = qa.CONFIG
+    data = {
+        "MODE": "ATTACKER",
+        "WINDOW_TITLE": "水靈谷",
+        "MINIMAP": {
+            "REGION": None,
+            "HSV_LOW": [22, 80, 175],
+            "HSV_HIGH": [38, 255, 255],
+        },
+        "NETWORK": {
+            "ENABLED": True,
+            "PORT": 47800,
+            "PAIR_CODE": "maple",
+            "PEER_IP": "",
+            "REMOTE": False,               # 允許開發者電腦更新這台並讀取紀錄
+        },
+        "SUPPORT_BUFFS": [
+            {
+                "name": "輔助1",
+                "enabled": False,
+                "icon": "ui_templates/buff_1.png",
+                "key": "1",
+                "duration": 180,
+            },
+        ],
+        "SUPPORT_RETRY_WAIT": 30,
+        # 打怪角色幫撿物角色補的技能，格式和 SUPPORT_BUFFS 相同
+        "ATTACKER_BUFFS": [],
+        # 撿物角色放在自己身上的技能，格式和 SUPPORT_BUFFS 相同
+        "SELF_BUFFS": [],
+        "LOOTER": {
+            "MODEL_PATH": "item.pt",
+            "ITEM_CLASS": "item",
+            "ITEM_CONFIDENCE": 0.5,
+            "ITEM_NAME": "精密的機械晶片",   # 遊戲右下角「獲取物品。(…)」顯示的書本名稱
+            "CHARACTER_NAME": "",
+            "NAME_IMAGE": "my_name.png",
+            "NAME_THRESHOLD": 0.8,
+            "NAME_TO_FOOT_PX": 14,
+            "PICKUP_KEY": "z",
+            "JUMP_KEY": "alt",
+            "TELEPORT_KEY": "",
+            "ROPE_RECORD_KEY": "f1",
+            "LEARN_KEY": "f2",
+            "SAME_FLOOR_PX": 45,
+            "PICKUP_RANGE_PX": 25,
+            "CHASE_TIMEOUT": 3.5,
+            "IGNORE_SECONDS": 10,
+            "ROPE_COOLDOWN": 15,
+            "RENDEZVOUS_TIMEOUT": 60,
+        },
+    }
+
+    for name in PAIRS:
+        data[name] = list(cfg[name])
+
+    for name in PLAIN:
+        data[name] = cfg[name]
+
+    data["buffs"] = {
+        s["name"]: {
+            "enabled": True,
+            "key": s["key"],
+            "duration": s["duration"],
+            "elite": s["key"] in cfg["ELITE_BUFF_KEYS"],
+        }
+        for s in cfg["BUFF_SKILLS"]
+    }
+    return data
+
+
+def use_config(name):
+    """指定設定檔；相對路徑以程式所在資料夾為準。
+
+    非預設設定檔會有自己的紀錄檔與熱重載狀態檔，同一台電腦才能同時開兩個。
+    """
+    global SETTINGS_FILE, LOG_FILE, RELOAD_FILE
+    SETTINGS_FILE = BASE_DIR / name
+
+    if SETTINGS_FILE.name != "settings.json":
+        LOG_FILE = LOG_DIR / f"run_{SETTINGS_FILE.stem}.log"
+        RELOAD_FILE = LOG_DIR / f"reload_{SETTINGS_FILE.stem}.json"
+
+
+def merge(base, extra):
+    """把使用者設定蓋到預設值上，缺少的欄位沿用預設。"""
+    out = copy.deepcopy(base)
+
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = merge(out[key], value)
+        else:
+            out[key] = value
+
+    return out
+
+
+def upgrade_settings(saved):
+    """舊設定檔左右共用一個移動次數，拆成左、右兩個。"""
+    saved = dict(saved)
+    steps = saved.pop("PATROL_STEPS", None)
+    if steps is not None:
+        saved.setdefault("PATROL_STEPS_LEFT", list(steps))
+        saved.setdefault("PATROL_STEPS_RIGHT", list(steps))
+    return saved
+
+
+def check_settings(data):
+    if data["MODE"] not in ("ATTACKER", "LOOTER"):
+        raise ValueError('MODE 只能是 "ATTACKER" 或 "LOOTER"')
+
+    region = data["MINIMAP"]["REGION"]
+    if region is not None and (
+        len(region) != 4 or min(region[2:]) < 20 or min(region) < 0
+    ):
+        raise ValueError("MINIMAP.REGION 必須是 null 或 [x, y, 寬, 高]")
+
+    names = [b["name"] for b in data["SUPPORT_BUFFS"]]
+    if len(names) != len(set(names)):
+        raise ValueError("SUPPORT_BUFFS 有重複的 name")
+
+    names = [b["name"] for b in data["SELF_BUFFS"]]
+    if len(names) != len(set(names)):
+        raise ValueError("SELF_BUFFS 有重複的 name")
+
+    names = [b["name"] for b in data["ATTACKER_BUFFS"]]
+    if len(names) != len(set(names)):
+        raise ValueError("ATTACKER_BUFFS 有重複的 name")
+
+    keys = [data["AREA_SKILL_KEY"], data["SINGLE_SKILL_KEY"]]
+    keys += [b["key"] for b in data["buffs"].values()]
+    keys += [
+        b["key"] for name in ("SUPPORT_BUFFS", "SELF_BUFFS", "ATTACKER_BUFFS")
+        for b in data[name]
+    ]
+    keys += [data["LOOTER"]["PICKUP_KEY"], data["LOOTER"]["JUMP_KEY"]]
+
+    for key in keys:
+        qa.scan_code(key)
+
+    return data
+
+
+def load_settings():
+    defaults = default_settings()
+
+    if not SETTINGS_FILE.is_file():
+        SETTINGS_FILE.write_text(
+            json.dumps(defaults, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        log.info("已建立預設設定檔：%s", SETTINGS_FILE)
+        return defaults
+
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise ValueError(f"{SETTINGS_FILE.name} 格式錯誤：{exc}") from None
+
+    return check_settings(merge(defaults, upgrade_settings(saved)))
+
+
+def attacker_config(settings):
+    """把 settings.json 的主攻欄位套進 qa_runner 的設定，其餘參數維持原值。"""
+    cfg = copy.deepcopy(qa.CONFIG)
+
+    for name in PAIRS:
+        cfg[name] = tuple(settings[name])
+
+    for name in PLAIN:
+        cfg[name] = settings[name]
+
+    skills = []
+    for skill in cfg["BUFF_SKILLS"]:
+        buff = settings["buffs"][skill["name"]]
+        if buff["enabled"]:
+            skill.update(key=buff["key"], duration=buff["duration"])
+            skills.append(skill)
+
+    cfg["BUFF_SKILLS"] = skills
+    cfg["ELITE_BUFF_KEYS"] = tuple(
+        s["key"] for s in skills if settings["buffs"][s["name"]]["elite"]
+    )
+    return cfg
+
+
+# ---------- 紀錄與除錯截圖 ----------
+def setup_logging():
+    LOG_DIR.mkdir(exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+    )
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    )
+    log.addHandler(handler)
+
+
+def save_fail_shot(frame, lines, origin=(0, 0), marks=()):
+    """存下帶座標標記的截圖。lines 只能用英數；marks 為 (x, y, 標籤, 顏色)。"""
+    if frame is None:
+        return None
+
+    image = frame.copy()
+
+    for i, text in enumerate(lines):
+        pos = (origin[0] + 200, origin[1] + 60 + i * 26)
+        cv2.putText(image, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4)
+        cv2.putText(
+            image, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2
+        )
+
+    for x, y, label, color in marks:
+        x, y = int(x), int(y)
+        cv2.drawMarker(image, (x, y), color, cv2.MARKER_CROSS, 14, 1)
+        cv2.putText(
+            image, label, (x + 8, y - 4),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1,
+        )
+
+    LOG_DIR.mkdir(exist_ok=True)
+    path = LOG_DIR / time.strftime("fail_%Y%m%d_%H%M%S.png")
+    ok, buf = cv2.imencode(".png", image)
+
+    if ok:
+        buf.tofile(str(path))
+        log.warning("[除錯] 截圖：%s", path.name)
+
+    return path
+
+
+# ---------- 遊戲視窗與畫面 ----------
+user32 = ctypes.WinDLL("user32")
+dwmapi = ctypes.WinDLL("dwmapi")
+ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [ENUM_PROC, wintypes.LPARAM]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetForegroundWindow.restype = wintypes.HWND
+dwmapi.DwmGetWindowAttribute.argtypes = [
+    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+]
+
+
+class GameWindow:
+    """依標題找遊戲視窗。標題需完全相符，可用 * 當萬用字元。"""
+
+    def __init__(self, title):
+        self.title = title
+        self.hwnd = None
+
+    def find(self):
+        """回傳視窗可見範圍 (left, top, right, bottom)；找不到或已最小化回傳 None。"""
+        found = []
+
+        def visit(hwnd, _):
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                text = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, text, 256)
+                if fnmatch.fnmatchcase(text.value, self.title):
+                    found.append(hwnd)
+            return True
+
+        user32.EnumWindows(ENUM_PROC(visit), 0)
+        self.hwnd = found[0] if found else None
+
+        if self.hwnd is None:
+            return None
+
+        # DWMWA_EXTENDED_FRAME_BOUNDS：不含 Windows 隱形邊框的實際範圍
+        rect = wintypes.RECT()
+        if dwmapi.DwmGetWindowAttribute(
+            self.hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)
+        ):
+            return None
+
+        return rect.left, rect.top, rect.right, rect.bottom
+
+    def is_foreground(self):
+        return (
+            self.hwnd is not None
+            and user32.GetForegroundWindow() == self.hwnd
+        )
+
+
+class WindowVision(qa.Vision):
+    """擷取遊戲所在的整個螢幕（YOLO 的輸入維持不變），並記錄視窗在畫面中的範圍。"""
+
+    REFRESH = 0.5
+
+    def __init__(self, cfg, title):
+        super().__init__(cfg)
+        self.window = GameWindow(title)
+        self.rect = None
+        self.found = None
+        self.last = None
+        self.next_refresh = 0.0
+        self.warned = False
+        self.refresh()
+
+    def refresh(self):
+        self.next_refresh = time.monotonic() + self.REFRESH
+        found = self.window.find()
+
+        if found is None:
+            self.rect = self.found = None
+            if not self.warned:
+                self.warned = True
+                log.warning(
+                    "[視窗] 找不到「%s」，暫時搜尋整個螢幕", self.window.title
+                )
+            return
+
+        if found != self.found:
+            log.info("[視窗] 遊戲視窗左上角 (%d, %d)", *found[:2])
+        self.found = found
+        self.warned = False
+
+        x1, y1, x2, y2 = found
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+
+        for m in self.sct.monitors[1:]:
+            if (
+                m["left"] <= cx < m["left"] + m["width"]
+                and m["top"] <= cy < m["top"] + m["height"]
+            ):
+                self.region = m
+                break
+
+        left, top = self.region["left"], self.region["top"]
+        self.rect = (
+            max(0, x1 - left), max(0, y1 - top),
+            min(self.region["width"], x2 - left),
+            min(self.region["height"], y2 - top),
+        )
+
+    def grab(self):
+        if time.monotonic() >= self.next_refresh:
+            self.refresh()
+
+        self.last = super().grab()
+        return self.last
+
+    def game_ready(self):
+        """遊戲視窗存在且在最前面，才適合送出按鍵。"""
+        if time.monotonic() >= self.next_refresh:
+            self.refresh()
+
+        return self.window.is_foreground()
+
+    def origin(self):
+        return self.rect[:2] if self.rect else (0, 0)
+
+    def crop(self, frame):
+        if self.rect is None:
+            return frame
+
+        x1, y1, x2, y2 = self.rect
+        part = frame[y1:y2, x1:x2]
+        return part if min(part.shape[:2]) >= 300 else frame
+
+    def save_evidence(self, frame):
+        """只存遊戲視窗，不拍到桌面上的其他程式。"""
+        return super().save_evidence(self.crop(frame))
+
+
+class WindowMinimap(qa.Minimap):
+    """小地圖定位，座標以遊戲視窗左上角為基準。"""
+
+    def __init__(self, cfg, options, vision):
+        super().__init__(cfg)
+        self.vision = vision
+        self.region = options["REGION"]
+        self.low = np.array(options["HSV_LOW"], np.uint8)
+        self.high = np.array(options["HSV_HIGH"], np.uint8)
+        self.area = None
+
+    def map_area(self, view):
+        if self.region is not None:
+            x, y, w, h = self.region
+            self.area = (x, y, x + w, y + h)
+        else:
+            self.area = super().map_area(view)
+
+        return self.area
+
+    def player_x(self, frame):
+        return super().player_x(self.vision.crop(frame))
+
+    def player_pos(self, frame):
+        """以 HSV 遮罩找自己的黃點，回傳小地圖內座標 (x, y)。"""
+        view = self.vision.crop(frame)
+        area = self.map_area(view)
+
+        if area is None:
+            return None
+
+        x1, y1, x2, y2 = area
+        part = view[y1:y2, x1:x2]
+
+        if part.size == 0:
+            return None
+
+        mask = cv2.inRange(
+            cv2.cvtColor(part, cv2.COLOR_BGR2HSV), self.low, self.high
+        )
+        pos = self.find_dot(mask)
+
+        return self.find_disc(mask) if pos is None else pos
+
+    DISC = np.array([
+        [0, 0, 1, 1, 0, 0], [0, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1],
+        [1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 0], [0, 0, 1, 1, 0, 0],
+    ], np.float32)
+
+    def find_disc(self, mask):
+        """黃點和別的黃色圖案黏在一起時，比對圓點的形狀。
+
+        隊長的橘點上方有黃色小「+」，兩人靠近時就會黏成一塊。
+        """
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        best = None
+
+        for i in range(1, count):
+            x, y, w, h, area = map(int, stats[i])
+            if not 20 <= area <= 60 or w < 6 or h < 6:
+                continue
+            part = (labels[y:y + h, x:x + w] == i).astype(np.float32)
+            part = np.pad(part, 1)
+            # 圓點內要填滿，圓點外越空越好
+            score = cv2.matchTemplate(part, self.DISC * 2 - 1, cv2.TM_CCORR)
+            fill = cv2.matchTemplate(part, self.DISC, cv2.TM_CCORR)
+            score[fill < self.DISC.sum() * 0.9] = -99
+            _, value, _, (px, py) = cv2.minMaxLoc(score)
+            if value > -99 and (best is None or value > best[0]):
+                best = value, x + px + 1.5, y + py + 1.5
+        return best and best[1:]
+
+    @staticmethod
+    def find_dot(mask):
+        count, _, stats, centers = cv2.connectedComponentsWithStats(
+            mask, connectivity=8
+        )
+        dots = [
+            (abs(int(stats[i][4]) - 24), float(centers[i][0]), float(centers[i][1]))
+            for i in range(1, count)
+            if 12 <= stats[i][4] <= 40
+            and 4 <= stats[i][2] <= 8
+            and 4 <= stats[i][3] <= 8
+        ]
+        return min(dots)[1:] if dots else None
+
+    MATE_LOW, MATE_HIGH = (5, 150, 200), (20, 255, 255)    # 隊友的橘點
+
+    def mates(self, frame):
+        """隊友橘點在小地圖內的座標。要在 player_pos 之後呼叫。"""
+        if self.area is None:
+            return []
+
+        x1, y1, x2, y2 = self.area
+        part = self.vision.crop(frame)[y1:y2, x1:x2]
+        if part.size == 0:
+            return []
+
+        mask = cv2.inRange(
+            cv2.cvtColor(part, cv2.COLOR_BGR2HSV), self.MATE_LOW, self.MATE_HIGH
+        )
+        count, _, stats, centers = cv2.connectedComponentsWithStats(mask)
+        return [
+            (float(centers[i][0]), float(centers[i][1]))
+            for i in range(1, count) if 6 <= stats[i][4] <= 40
+        ]
+
+    def map_key(self):
+        """以小地圖尺寸區分地圖，避免拿別張地圖的繩子來用。"""
+        if self.area is None:
+            return None
+
+        x1, y1, x2, y2 = self.area
+        return f"{x2 - x1}x{y2 - y1}"
+
+    def map_title(self, frame):
+        """取出小地圖上方的地圖名稱（白字），回傳 (文字遮罩, 原圖)；讀不到為 None。"""
+        if self.area is None or self.region is not None:
+            return None
+
+        x1, y1, x2, _ = self.area
+        part = self.vision.crop(frame)[max(0, y1 - 46):max(0, y1 - 8), x1 + 42:x2]
+        if part.size == 0:
+            return None
+
+        mask = part.min(axis=2) >= 225
+        rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+
+        if mask.sum() < 60:
+            return None
+        return mask[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1], part
+
+
+class WindowBuffIcons(qa.BuffIcons):
+    """Buff 圖示比對，只搜尋遊戲視窗上方。"""
+
+    def __init__(self, cfg, vision):
+        super().__init__(cfg)
+        self.vision = vision
+
+    def scores(self, frame):
+        return super().scores(self.vision.crop(frame))
+
+
+# ---------- 區網連線 ----------
+class LinkNode:
+    """UDP 廣播自動配對：同一組 PAIR_CODE、角色相反的兩台電腦會互相配對。"""
+
+    HELLO_INTERVAL = 1.0
+    PEER_TIMEOUT = 5.0
+    PORT_SPAN = 4                          # 連接埠被占用時，最多往後找到第幾個
+
+    def __init__(self, role, code, port, peer_ip=""):
+        self.role = role
+        self.peer_ip = peer_ip             # 不同網段收不到廣播，指定後直接連過去
+        self.code = code
+        self.ports = range(port, port + self.PORT_SPAN)
+        self.id = uuid.uuid4().hex[:8]
+        self.inbox = queue.Queue()
+        self.peer = None                   # (id, (ip, port), 最後收到時間)
+        self.closed = threading.Event()
+        self.same_role_warned = False
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.sock.settimeout(0.2)
+        self.port = self.bind()
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
+        log.info("[連線] %s 等待配對（UDP %d）", role, self.port)
+
+    def bind(self):
+        """同一台電腦開兩個實例時，後開的自動改用下一個連接埠。"""
+        for port in self.ports:
+            try:
+                self.sock.bind(("", port))
+                return port
+            except OSError as exc:
+                log.info("[連線] UDP %d 無法使用（%s），改試下一個", port, exc)
+
+        raise OSError(
+            f"UDP {self.ports[0]}～{self.ports[-1]} 都無法使用，請修改 NETWORK.PORT"
+        )
+
+    @property
+    def connected(self):
+        return self.peer is not None
+
+    def targets(self):
+        """每張網卡各自的廣播位址，避免只從 VMware 之類的虛擬網卡送出。"""
+        hosts = {"255.255.255.255"}
+        if self.peer_ip:
+            hosts.add(self.peer_ip)
+
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                hosts.add(ip.rsplit(".", 1)[0] + ".255")
+        except OSError:
+            pass
+
+        return hosts
+
+    def transmit(self, address, kind, data):
+        packet = {
+            "app": "qa_dual", "code": self.code, "id": self.id,
+            "role": self.role, "port": self.port, "type": kind, **data,
+        }
+
+        try:
+            self.sock.sendto(
+                json.dumps(packet, ensure_ascii=False).encode("utf-8"), address
+            )
+        except OSError:
+            pass                           # 網路暫時中斷，下次心跳會再送
+
+    def send(self, kind, **data):
+        peer = self.peer
+        if peer is None:
+            return False
+
+        self.transmit(peer[1], kind, data)
+        return True
+
+    def work(self):
+        next_hello = 0.0
+
+        while not self.closed.is_set():
+            now = time.monotonic()
+
+            if self.peer is not None and now - self.peer[2] > self.PEER_TIMEOUT:
+                log.warning("[連線] 與另一台電腦失去連線，重新等待配對")
+                self.peer = None
+
+            if now >= next_hello:
+                next_hello = now + self.HELLO_INTERVAL
+                for host in self.targets():
+                    for port in self.ports:
+                        self.transmit((host, port), "HELLO", {})
+                self.send("HELLO")
+
+            try:
+                raw, address = self.sock.recvfrom(4096)
+            except OSError:                # 逾時，或對方尚未開啟連接埠
+                continue
+
+            try:
+                self.receive(json.loads(raw.decode("utf-8")), address)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue                   # 不是本程式的封包
+
+    def receive(self, msg, address):
+        if (
+            msg["app"] != "qa_dual"
+            or msg["code"] != self.code
+            or msg["id"] == self.id
+        ):
+            return
+
+        if msg["role"] == self.role:
+            if not self.same_role_warned:
+                self.same_role_warned = True
+                log.warning(
+                    "[連線] %s 也是 %s，請把其中一台的 MODE 改掉",
+                    address[0], self.role,
+                )
+            return
+
+        if self.peer is not None and self.peer[0] != msg["id"]:
+            return                         # 已和別台配對；對方重啟會在逾時後重新配對
+
+        if self.peer is None:
+            log.info("[連線] 已與 %s（%s）配對", address[0], msg["role"])
+
+        # 回覆到封包實際的來源；經過路由器時連接埠會被改掉，不能用對方自報的
+        self.peer = msg["id"], address, time.monotonic()
+
+        if msg["type"] != "HELLO":
+            self.inbox.put(msg)
+
+    def poll(self):
+        while True:
+            try:
+                yield self.inbox.get_nowait()
+            except queue.Empty:
+                return
+
+    def close(self):
+        self.closed.set()
+        self.thread.join(1)
+        self.sock.close()
+
+
+def open_link(settings, role):
+    net = settings["NETWORK"]
+
+    if not net["ENABLED"]:
+        return None
+
+    peer_ip = net["PEER_IP"].strip()
+    if peer_ip:
+        socket.inet_aton(peer_ip)          # 格式錯誤時在啟動階段就報錯
+        log.info("[連線] 除了廣播，也直接連到 %s", peer_ip)
+    return LinkNode(role, net["PAIR_CODE"], int(net["PORT"]), peer_ip)
+
+
+# ---------- 主攻端 ----------
+class SupportBuffWatch:
+    """監看輔助端提供的 Buff，消失時送出 REQUEST_BUFF，並回覆是否已經吃到。"""
+
+    INTERVAL = 0.3
+    MISSING_CHECKS = 3
+
+    def __init__(self, cfg, settings, node, vision, minimap):
+        self.node = node
+        self.vision = vision
+        self.minimap = minimap
+        self.retry_wait = settings["SUPPORT_RETRY_WAIT"]
+        self.skills = {
+            b["name"]: b for b in settings["SUPPORT_BUFFS"] if b["enabled"]
+        }
+        with_icon = [
+            b for b in self.skills.values()
+            if b.get("icon") and qa.resolve(b["icon"]).is_file()
+        ]
+        self.icons = (
+            WindowBuffIcons({**cfg, "BUFF_SKILLS": with_icon}, vision)
+            if with_icon else None
+        )
+        self.threshold = cfg["BUFF_ICON_THRESHOLD"]
+        self.missing = dict.fromkeys(self.skills, 0)
+        self.expires = dict.fromkeys(self.skills, 0.0)
+        self.hold_until = dict.fromkeys(self.skills, 0.0)
+        self.request = dict.fromkeys(self.skills)
+        self.pos = None
+        self.next_scan = 0.0
+        # 反過來幫撿物角色補的技能
+        self.helps = {
+            b["name"]: b for b in settings["ATTACKER_BUFFS"] if b["enabled"]
+        }
+        self.can_help = lambda: True       # 由 AttackerRunner 設定；打菁英怪時先不補
+        self.help_job = None               # (技能, 請求, 第幾次, 時間)
+        self.help_done = {}                # 請求 -> 已施放到第幾次
+
+        for name in self.helps:
+            log.info("[連動] 可以幫撿物角色補 %s", name)
+
+        for name in self.skills:
+            log.info(
+                "[連動] 監看 %s（%s）", name,
+                "圖示" if self.uses_icon(name) else "沒有圖示檔，改用秒數倒數",
+            )
+
+        if not self.skills:
+            log.warning("[連動] SUPPORT_BUFFS 沒有啟用任何技能，不會請求補 Buff")
+
+    def uses_icon(self, name):
+        return self.icons is not None and name in self.icons.icons
+
+    HELP_FRESH = 2.0                       # 撿物角色多久沒重送就當作已經離開
+
+    def answer_help(self, frame, msg):
+        """撿物角色請求補技能：回報自己的位置；對方到旁邊了就排進施放。"""
+        name, req, ready = msg["skill"], msg["req"], int(msg.get("ready", 0))
+
+        if name not in self.helps:
+            self.node.send("HELP_DENY", skill=name, req=req)
+            return
+
+        if ready and ready <= self.help_done.get(req, 0):
+            self.node.send("HELP_CAST", skill=name, req=req, n=ready)
+            return                         # 已經放過，先前的通知可能掉封包
+
+        if not self.can_help():
+            return
+
+        if ready:
+            self.help_job = name, req, ready, time.monotonic()
+
+        self.pos = self.minimap.player_pos(frame) or self.pos
+        if self.pos is not None:
+            self.node.send(
+                "HELP_POS", skill=name, req=req, x=self.pos[0], y=self.pos[1]
+            )
+
+    def next_help(self):
+        job = self.help_job
+        if job is not None and time.monotonic() - job[3] > self.HELP_FRESH:
+            job = self.help_job = None
+        return job
+
+    def finish_help(self, job):
+        name, req, n, _ = job
+        self.help_job = None
+        self.help_done = {req: n}
+        self.node.send("HELP_CAST", skill=name, req=req, n=n)
+
+    def tick(self, frame):
+        now = time.monotonic()
+        checks = set()
+
+        for msg in self.node.poll():
+            name = msg.get("skill")
+            if msg["type"] == "REQUEST_HELP":
+                self.answer_help(frame, msg)
+                continue
+            if name not in self.skills:
+                continue
+            if msg["type"] == "BUFF_CHECK":
+                checks.add((name, msg.get("req")))
+            elif msg["type"] == "BUFF_GIVEUP":
+                self.request[name] = None
+                self.hold_until[name] = now + self.retry_wait
+                log.warning(
+                    "[連動] 輔助端無法補上 %s，%.0f 秒後再請求",
+                    name, self.retry_wait,
+                )
+
+        if not self.skills or (now < self.next_scan and not checks):
+            return
+
+        self.next_scan = now + self.INTERVAL
+        self.pos = self.minimap.player_pos(frame) or self.pos
+        scores = self.icons.scores(frame) if self.icons else {}
+
+        for name, skill in self.skills.items():
+            asked = [req for n, req in checks if n == name]
+
+            if self.uses_icon(name):
+                present = scores[name] >= self.threshold
+            else:
+                # 沒有圖示可確認，只能以輔助端回報已施放為準
+                if asked:
+                    self.expires[name] = now + skill["duration"]
+                present = now < self.expires[name]
+
+            if present:
+                self.missing[name] = 0
+                if self.request[name] is not None:
+                    log.info("[連動] %s 已生效", name)
+                    self.request[name] = None
+                for req in asked:
+                    self.node.send("BUFF_CONFIRMED", skill=name, req=req)
+                continue
+
+            self.missing[name] += 1
+
+            if (
+                self.missing[name] < self.MISSING_CHECKS
+                or now < self.hold_until[name]
+                or self.pos is None
+                or not self.node.connected
+            ):
+                continue
+
+            if self.request[name] is None:
+                self.request[name] = uuid.uuid4().hex[:8]
+                log.info(
+                    "[連動] %s 消失，請求補 Buff（小地圖 %.0f, %.0f）",
+                    name, *self.pos,
+                )
+
+            # 未生效前持續重送：可容忍 UDP 掉封包，座標也保持最新
+            self.node.send(
+                "REQUEST_BUFF", skill=name, req=self.request[name],
+                x=self.pos[0], y=self.pos[1],
+            )
+
+
+class AttackerRunner(qa.QARunner):
+    """原本的打怪流程，只換上視窗相對定位並加掛區網連動。"""
+
+    def __init__(self, cfg, settings, node):
+        super().__init__(cfg)
+        self.vision.sct.close()
+        self.vision = WindowVision(cfg, settings["WINDOW_TITLE"])
+        self.minimap = WindowMinimap(cfg, settings["MINIMAP"], self.vision)
+        self.buffs.icons = WindowBuffIcons(cfg, self.vision)
+        self.watch = (
+            SupportBuffWatch(cfg, settings, node, self.vision, self.minimap)
+            if node else None
+        )
+        self.watched_frame = None
+        if self.watch:
+            self.watch.can_help = lambda: not self.elite_active
+
+    def help_due(self):
+        return self.watch is not None and self.watch.next_help() is not None
+
+    def give_help(self):
+        """撿物角色已經站在旁邊，停下攻擊幫忙放一次；有沒有吃到由對方確認。"""
+        self.set_state(qa.State.BUFF_MANAGER)
+        self.release_all()
+        self.wait(self.cfg["ATTACK_END_DELAY"])
+        job = self.watch.next_help()
+        if job is None:                    # 等動作結束時對方離開了
+            return
+
+        name = job[0]
+        key = self.watch.helps[name]["key"]
+        log.info("[連動] 幫撿物角色施放 %s（按鍵 %s，第 %d 次）", name, key, job[2])
+        self.tap(key)
+        self.watch.finish_help(job)
+
+        for i, skill in enumerate(self.buffs.skills):
+            if skill["key"] == key and (
+                self.buffs.active[i] or not self.buffs.has_icon(i)
+            ):
+                self.buffs.mark_cast(i, verified=False)   # 自己的同一個技能也重新計時
+
+        self.wait(LooterRunner.CAST_DELAY)
+
+    def handle_verification(self, frame, score):
+        self.hold_for_human(frame, f"偵測到驗證彈窗（相似度 {score:.2f}）")
+
+    def watch_buffs(self):
+        frame = self.vision.last
+
+        if self.watch and frame is not None and frame is not self.watched_frame:
+            self.watched_frame = frame
+            self.watch.tick(frame)
+
+    waiting = False                        # 遊戲不在最前面，暫時不送按鍵
+
+    def wait_for_game(self):
+        """切去看別的程式時先放開按鍵等待，避免按鍵打進那個程式，也避免誤判測謊。"""
+        if (
+            self.vision.game_ready()
+            or self.stop_event.is_set() or self.pause_event.is_set()
+        ):
+            return
+
+        self.release_all()
+        self.waiting = True
+        log.info("[視窗] 遊戲不在最前面，先放開按鍵等待")
+
+        try:
+            while not self.vision.game_ready():
+                if self.stop_event.is_set() or self.pause_event.is_set():
+                    break
+                frame = self.vision.grab()
+                visible, score = self.vision.popup_visible(frame)
+                if visible:                # 等待期間仍會提醒驗證視窗
+                    self.interrupt_for_popup(frame, score)
+                time.sleep(0.3)
+            else:
+                log.info("[視窗] 遊戲回到最前面，繼續")
+                time.sleep(0.3)            # 等畫面切換完成
+        finally:
+            self.waiting = False
+        raise qa.ActionInterrupted
+
+    def check_interrupt(self):
+        self.wait_for_game()
+        super().check_interrupt()
+        self.watch_buffs()
+
+    def look(self):
+        self.wait_for_game()
+        objects = super().look()
+        self.watch_buffs()
+        return objects
+
+
+# ---------- 輔助端 ----------
+class Interrupted(Exception):
+    """暫停、結束或驗證視窗，中斷目前動作。"""
+
+
+class BuffRequested(Exception):
+    """收到補 Buff 請求，中斷撿物。"""
+
+
+class OwnBuffDue(BuffRequested):
+    """自己的輔助技能到期，中斷撿物。"""
+
+
+class HelpReady(BuffRequested):
+    """自己缺技能，而且主攻手回應可以幫忙補，中斷撿物。"""
+
+
+class ItemSpotted(Exception):
+    """走動途中看到同層道具，先停下來撿。"""
+
+
+class LostPosition(Exception):
+    """小地圖讀不到自己的黃點。"""
+
+
+class Keys:
+    """按鍵輸出。只允許白名單內的按鍵，輔助端因此不可能按到攻擊技能。"""
+
+    def __init__(self, allowed):
+        self.allowed = set(allowed)
+        self.held = set()
+
+        for key in self.allowed:
+            qa.scan_code(key)
+
+    def down(self, key):
+        if key not in self.allowed:
+            raise ValueError(f"輔助模式不允許按鍵：{key}")
+
+        self.held.add(key)
+        qa.send_key(key)
+
+    def up(self, key):
+        qa.send_key(key, up=True)
+        self.held.discard(key)
+
+    def tap(self, key, seconds=0.06):
+        try:
+            self.down(key)
+            time.sleep(seconds)
+        finally:
+            self.up(key)
+
+    @contextmanager
+    def hold(self, key):
+        try:
+            self.down(key)
+            yield
+        finally:
+            self.up(key)
+
+    def walk(self, direction):
+        """direction：-1 往左、1 往右、0 停下。"""
+        want = {-1: "left", 1: "right"}.get(direction)
+
+        for key in ("left", "right"):
+            if key != want and key in self.held:
+                self.up(key)
+
+        if want and want not in self.held:
+            self.down(want)
+
+    def release_all(self):
+        for key in self.allowed | self.held:
+            self.up(key)
+
+
+class RopeBook:
+    """一張地圖的路線：繩子、平台範圍與平台邊緣，座標都是小地圖像素。
+
+    繩子的 x、y 是繩底位置，top 是爬上去後站的位置。
+    """
+
+    def __init__(self, path=None):
+        self.path = path
+        self.extra = {}                    # 地圖名稱等其他欄位，存檔時一併寫回
+        self.ropes = []
+        self.gaps = []
+        self.floors = []                   # {"y", "x1", "x2"}
+        self.links = []                    # 跳躍點與瞬移點，見 RouteLearner.add_link
+        self.used = {}
+        self.climb_cost = lambda rope: 0   # 難爬的繩子多算幾秒，由 LooterRunner 設定
+
+        if path is not None and path.is_file():
+            self.load(path)
+
+    @staticmethod
+    def read(path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for key, fields in (
+                ("ropes", "xy"), ("gaps", "xy"), ("floors", ("y", "x1", "x2")),
+                ("links", "xy"),
+            ):
+                for item in data.setdefault(key, []):
+                    item["map"].split("x")
+                    for name in fields:
+                        float(item[name])
+            return data
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"{path.name} 格式錯誤：{exc!r}") from None
+
+    def load(self, path):
+        data = self.read(path)
+        self.path = path
+        self.ropes, self.gaps, self.floors, self.links = (
+            data.pop(k) for k in ("ropes", "gaps", "floors", "links")
+        )
+        self.extra = data
+        self.used = {}
+
+    @staticmethod
+    def same_map(a, b):
+        """同一張地圖量到的高度會有 1～2 像素浮動，所以容許些微誤差。"""
+        if a is None or b is None:
+            return False
+
+        (w1, h1), (w2, h2) = (map(int, k.split("x")) for k in (a, b))
+        return abs(w1 - w2) <= 2 and abs(h1 - h2) <= 3
+
+    def add(self, map_key, x, y, top=None):
+        self.ropes = [
+            r for r in self.ropes
+            if not self.same_map(r["map"], map_key)
+            or abs(r["x"] - x) > 2 or abs(r["y"] - y) > 2
+        ]
+        self.ropes.append({"map": map_key, "x": round(x, 1), "y": round(y, 1)})
+        if top is not None:
+            self.ropes[-1]["top"] = [round(v, 1) for v in top]
+        self.save()
+
+    def ensure_floor(self, map_key, x, y):
+        """到得了但沒走過的平台，先記一小段，路線規劃才接得起來。"""
+        if self.platform(map_key, y, x) is None:
+            self.floors.append({
+                "map": map_key, "y": round(y, 1),
+                "x1": round(x - 1, 1), "x2": round(x + 1, 1),
+            })
+
+    def learn_links(self, map_key, links):
+        for link in links:
+            tx, ty = link["to"]
+            self.ensure_floor(map_key, link["x"], link["y"])
+            self.ensure_floor(map_key, tx, ty)
+            ends = [
+                self.platform(map_key, link["y"], link["x"]),
+                self.platform(map_key, ty, tx),
+            ]
+            if ends[0] is ends[1]:         # 在同一個平台上跳來跳去
+                continue
+
+            self.links = [
+                k for k in self.links
+                if not self.same_map(k["map"], map_key) or k["kind"] != link["kind"]
+                or abs(k["x"] - link["x"]) > 4 or abs(k["y"] - link["y"]) > 2
+                or abs(k["to"][0] - tx) > 6 or abs(k["to"][1] - ty) > 2
+            ] + [{"map": map_key, **link}]
+
+    def edges(self, map_key, teleport):
+        """目前地圖所有換平台的方法：(方法, 內容, 起點平台, 起點 x, 終點平台, 終點 x, 秒數)。"""
+        floors = [f for f in self.floors if self.same_map(f["map"], map_key)]
+        found = []
+
+        for rope in self.ropes:
+            if self.same_map(rope["map"], map_key) and rope.get("top"):
+                x, y = rope["top"]
+                found.append((
+                    "climb", rope, self.platform(map_key, rope["y"], rope["x"]),
+                    rope["x"], self.platform(map_key, y, x), x,
+                    2.5 + (rope["y"] - y) / 6 + self.climb_cost(rope),
+                ))
+
+        for link in self.links:
+            if not self.same_map(link["map"], map_key):
+                continue
+            if "teleport" in link["kind"] and not teleport:
+                continue
+            x, y = link["to"]
+            found.append((
+                "link", link, self.platform(map_key, link["y"], link["x"]),
+                link["x"], self.platform(map_key, y, x), x, 2.0,
+            ))
+
+        rope_xs = [r["x"] for r in self.ropes if self.same_map(r["map"], map_key)]
+
+        for floor in floors:               # 下跳會落在正下方最近的平台
+            below = {}
+            for x in np.arange(floor["x1"] + 1, floor["x2"] - 0.9, 1.0):
+                under = [
+                    f for f in floors
+                    if f["y"] > floor["y"] + 2 and f["x1"] + 1 <= x <= f["x2"] - 1
+                ]
+                if under:
+                    nearest = min(under, key=lambda f: f["y"])
+                    below.setdefault(id(nearest), (nearest, []))[1].append(float(x))
+
+            for target, places in below.values():
+                # 繩子旁會先挪開才跳，平台邊緣的窄縫也會被中間的平台接住，都盡量避開
+                clear = [
+                    x for x in places
+                    if all(abs(x - r) > 4 for r in rope_xs) and not any(
+                        floor["y"] + 2 < f["y"] < target["y"] - 2
+                        and f["x1"] - 3 <= x <= f["x2"] + 3 for f in floors
+                    )
+                ]
+                seconds = 1.5 if clear else 6.0
+                places = clear or places
+                x = places[len(places) // 2]
+                found.append(
+                    ("drop", {"x": x, "y": floor["y"]}, floor, x, target, x, seconds)
+                )
+
+        return [e for e in found if e[2] and e[4] and e[2] is not e[4]]
+
+    @staticmethod
+    def edge_ident(edge):
+        kind, item, _, x, target, _, _ = edge
+        return (
+            kind, item.get("kind"), round(x), round(item["y"]),
+            round(target["x1"]), round(target["y"]),
+        )
+
+    def plan(self, map_key, start, x, teleport, avoid=()):
+        """回傳 {平台 id: (秒數, 平台, 第一步, 到達時的 x)}，列出到得了的所有平台。"""
+        edges = [
+            e for e in self.edges(map_key, teleport) if self.edge_ident(e) not in avoid
+        ]
+        best = {id(start): (0.0, start, None)}
+        at = {id(start): x}
+        waiting = {id(start)}
+
+        while waiting:
+            node = min(waiting, key=lambda n: best[n][0])
+            waiting.discard(node)
+            cost, _, first = best[node]
+
+            for edge in edges:
+                _, _, source, leave_x, target, land_x, seconds = edge
+                if id(source) != node:
+                    continue
+
+                total = cost + seconds + abs(leave_x - at[node]) / 9
+                if id(target) not in best or total < best[id(target)][0]:
+                    best[id(target)] = total, target, first or edge
+                    at[id(target)] = land_x
+                    waiting.add(id(target))
+
+        del best[id(start)]
+        return {ident: (*found, at[ident]) for ident, found in best.items()}
+
+    def learn(self, map_key, ropes, floors, links=()):
+        """併入學習模式的結果；F1 手動記錄過的繩底較準，保留原座標。"""
+        for x, y, top in ropes:
+            known = [
+                r for r in self.on_floor(map_key, y, 2) if abs(r["x"] - x) <= 2
+            ]
+            if known:
+                known[0]["top"] = [round(v, 1) for v in top]
+            else:
+                self.add(map_key, x, y, top)
+
+        for y, x1, x2 in floors:
+            same = [
+                f for f in self.floors
+                if self.same_map(f["map"], map_key) and abs(f["y"] - y) <= 1
+                and f["x1"] <= x2 + 1.5 and x1 <= f["x2"] + 1.5
+            ]
+            self.floors = [f for f in self.floors if f not in same] + [{
+                "map": map_key, "y": round(y, 1),
+                "x1": round(min([x1] + [f["x1"] for f in same]), 1),
+                "x2": round(max([x2] + [f["x2"] for f in same]), 1),
+            }]
+
+        for rope in self.ropes:
+            if self.same_map(rope["map"], map_key) and rope.get("top"):
+                self.ensure_floor(map_key, rope["x"], rope["y"])
+                self.ensure_floor(map_key, *rope["top"])
+
+        self.learn_links(map_key, links)
+        self.save()
+
+    def save(self):
+        lists = ",\n".join(
+            f'  "{name}": [' + ",".join(
+                "\n    " + json.dumps(item, ensure_ascii=False) for item in items
+            ) + ("\n  ]" if items else "]")
+            for name, items in (
+                ("ropes", self.ropes), ("floors", self.floors), ("gaps", self.gaps),
+                ("links", self.links),
+            )
+        )
+        extra = json.dumps(self.extra, ensure_ascii=False, indent=2)[1:-1].rstrip()
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(
+            "{" + (extra + ",\n" if extra else "\n") + lists + "\n}\n",
+            encoding="utf-8",
+        )
+        os.replace(temp, self.path)        # 避免存到一半中斷而留下壞檔
+
+    def set_top(self, rope, x, y):
+        """記住爬上去後站的位置，之後才知道哪條繩子通到哪個平台。"""
+        old = rope.get("top")
+        if old is None or abs(old[0] - x) > 3 or abs(old[1] - y) > 2:
+            rope["top"] = [round(x, 1), round(y, 1)]
+            if self.floors:
+                self.ensure_floor(rope["map"], x, y)
+            self.save()
+
+    def add_gap(self, map_key, x, y):
+        """記住平台邊緣：同高度但隔著邊緣的平台走不過去。"""
+        if map_key is None or any(
+            self.same_map(g["map"], map_key)
+            and abs(g["x"] - x) <= 2 and abs(g["y"] - y) <= 3
+            for g in self.gaps
+        ):
+            return
+
+        self.gaps.append({"map": map_key, "x": round(x, 1), "y": round(y, 1)})
+        self.save()
+
+    def blocked(self, map_key, y, x1, x2):
+        """同一高度的 x1 與 x2 是否在不同平台上。"""
+        first, second = (self.platform(map_key, y, x) for x in (x1, x2))
+        if first and second:
+            return first is not second
+
+        low, high = sorted((x1, x2))
+        return any(
+            self.same_map(g["map"], map_key)
+            and abs(g["y"] - y) <= 3 and low < g["x"] < high
+            for g in self.gaps
+        )
+
+    def platform(self, map_key, y, x):
+        """站在 (x, y) 時所在的已知平台；沒學過就回傳 None。"""
+        near = [
+            (max(f["x1"] - x, x - f["x2"], 0), f) for f in self.floors
+            if self.same_map(f["map"], map_key) and abs(f["y"] - y) <= 2
+        ]
+        distance, floor = min(near, key=lambda n: n[0], default=(99, None))
+        return floor if distance <= 2 else None
+
+    def lowest(self, map_key):
+        """學過的平台中最低的高度；沒學過回傳 None。"""
+        return max((
+            f["y"] for f in self.floors if self.same_map(f["map"], map_key)
+        ), default=None)
+
+    def on_floor(self, map_key, y, tolerance):
+        return [
+            r for r in self.ropes
+            if self.same_map(r["map"], map_key)
+            and abs(r["y"] - y) <= tolerance
+        ]
+
+    @staticmethod
+    def ident(rope):
+        return rope["map"], rope["x"], rope["y"]
+
+    def mark(self, rope):
+        self.used[self.ident(rope)] = time.monotonic()
+
+    def pick(self, ropes, x):
+        """選最久沒爬的繩子（沒爬過的優先），同條件才取最近的，讓每條輪流爬到。"""
+        return min(ropes, key=lambda r: (
+            self.used.get(self.ident(r), float("-inf")), abs(r["x"] - x)
+        ))
+
+    def idle_for(self, rope):
+        return time.monotonic() - self.used.get(self.ident(rope), float("-inf"))
+
+
+class MapBook(RopeBook):
+    """以小地圖上的地圖名稱分辨地圖，每張地圖的路線各存一個檔案在 maps 資料夾。
+
+    文字辨識會認錯字，所以是拿名稱的圖樣比對；辨識出的文字只用來當檔名與顯示。
+    """
+
+    SIMILAR = 0.85
+    CONFIRM = 2                            # 連續幾次讀到同樣結果才切換
+
+    def __init__(self, folder=None):
+        super().__init__()
+        self.folder = folder or MAPS_DIR
+        self.maps = []                     # (檔案, 名稱遮罩)
+        self.title = None                  # 目前地圖的 (名稱遮罩, 原圖)
+        self.pending = None
+        self.count = 0
+
+        for path in sorted(self.folder.glob("*.json")):
+            try:
+                self.maps.append((path, self.decode(self.read(path)["title"])))
+            except (ValueError, KeyError) as exc:
+                log.warning("[地圖] 略過無法讀取的 %s：%s", path.name, exc)
+
+        if self.maps:
+            log.info(
+                "[地圖] 已記憶 %d 張：%s",
+                len(self.maps), "、".join(p.stem for p, _ in self.maps),
+            )
+
+    @staticmethod
+    def decode(rows):
+        mask = np.array([[c == "#" for c in row] for row in rows], bool)
+        if mask.ndim != 2 or not mask.any():
+            raise ValueError("title 不是有效的名稱圖樣")
+        return mask
+
+    @staticmethod
+    def similar(a, b):
+        if abs(a.shape[0] - b.shape[0]) > 2 or abs(a.shape[1] - b.shape[1]) > 2:
+            return 0.0
+
+        h, w = (max(a.shape[i], b.shape[i]) for i in (0, 1))
+        a, b = (np.pad(m, ((0, h - m.shape[0]), (0, w - m.shape[1]))) for m in (a, b))
+        return (a & b).sum() / (a | b).sum()
+
+    @property
+    def name(self):
+        return self.path.stem if self.path else "尚未記憶的地圖"
+
+    def sync(self, title):
+        """依畫面上的地圖名稱切換路線；真的換了地圖才回傳 True。"""
+        if title is None:
+            return False
+
+        if self.title is not None and self.similar(title[0], self.title[0]) >= self.SIMILAR:
+            self.pending = None
+            return False
+
+        if self.pending is None or self.similar(title[0], self.pending[0]) < self.SIMILAR:
+            self.pending, self.count = title, 1     # 名稱可能剛好被滑鼠等東西擋住
+            return False
+
+        self.count += 1
+        if self.count < self.CONFIRM:
+            return False
+
+        self.title, self.pending = title, None
+        same = [
+            p for p, m in self.maps if self.similar(title[0], m) >= self.SIMILAR
+        ]
+
+        if same:
+            self.load(max(same, key=self.richness))
+            log.info(
+                "[地圖] 進入「%s」，載入 %d 條繩子、%d 個平台",
+                self.name, len(self.ropes), len(self.floors),
+            )
+        else:
+            self.path, self.extra, self.used = None, {}, {}
+            self.ropes, self.gaps, self.floors, self.links = [], [], [], []
+            log.warning("[地圖] 這張地圖還沒有路線，請用學習模式走一圈，或記錄繩底")
+        return True
+
+    def richness(self, path):
+        """同一張地圖有好幾份時，用學得最完整的那份。"""
+        try:
+            data = self.read(path)
+        except (OSError, ValueError):
+            return -1, 0
+        return len(data["floors"]), len(data["ropes"]) + len(data["links"])
+
+    def save(self):
+        if self.path is None:
+            if self.title is None:
+                raise ValueError("讀不到地圖名稱，無法存檔")
+
+            self.folder.mkdir(exist_ok=True)
+            self.path = self.new_path()
+            self.extra = {"title": [
+                "".join("#" if v else "." for v in row) for row in self.title[0]
+            ]}
+            self.maps.append((self.path, self.title[0]))
+            log.info("[地圖] 新增地圖檔 maps/%s（可自行改檔名）", self.path.name)
+
+        super().save()
+
+    def new_path(self):
+        base = self.read_name(self.title[1]) or time.strftime("地圖_%Y%m%d_%H%M%S")
+        path, number = self.folder / f"{base}.json", 2
+
+        while path.exists():
+            path = self.folder / f"{base}_{number}.json"
+            number += 1
+        return path
+
+    @staticmethod
+    def read_name(image):
+        """讀出地圖名稱當檔名；沒有安裝文字辨識套件時回傳空字串。"""
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            big = cv2.resize(image, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            result = RapidOCR()(big)[0] or []
+            text = "-".join(line[1] for line in result if float(line[2]) >= 0.6)
+        except Exception as exc:
+            log.info("[地圖] 無法讀出地圖名稱文字，改用時間命名：%s", exc)
+            return ""
+        return "".join(c for c in text if c.isalnum() or c == "-").strip("-")[:40]
+
+
+class RouteLearner:
+    """看著玩家自己走，從黃點軌跡整理出平台範圍與繩子。
+
+    平台：同一高度連續走一段；繩子：X 不變、以爬行速度上升，之後站上較高的平台。
+    跳躍點：離地後先上升再落到別的平台；瞬移點：位置在一瞬間移動一大段。
+    """
+
+    FLOOR_TIME = 0.5                       # 同一高度至少走幾秒（排除跳躍的最高點）
+    FLOOR_SPAN = 3                         # 而且至少走多遠
+    CLIMB_RISE = 6                         # 上升超過一般跳躍的高度才算爬繩
+    CLIMB_SPEED = 15                       # 每秒上升超過此值是跳躍技能，不是爬繩
+    LOST_TIME = 0.5                        # 這麼久讀不到位置就重新開始
+    LAND_TIME = 0.35                       # 高度不變多久算站著（比跳躍最高點的停頓久）
+    AIR_TIME = 1.3                         # 離地超過這麼久就不是單純的跳躍
+    TELEPORT_STEP = 4                      # 一次位移超過此距離，而且
+    TELEPORT_SPEED = 80                    # 每秒超過此速度，才算瞬間移動
+
+    def __init__(self, map_key):
+        self.map_key = map_key
+        self.floors = []                   # [y, x1, x2]
+        self.ropes = []                    # (x, 繩底 y, (到頂後 x, y))
+        self.stand = None                  # 最近一次確定站著的高度
+        self.links = []
+        self.climbed = None                # 剛爬完、還沒確認站上平台的 (x, 繩底 y, 頂 y)
+        self.reset()
+
+    def reset(self):
+        self.last = self.walk = self.climb = None
+        self.prev = self.rest = self.leave = None
+
+    def feed(self, now, x, y):
+        if self.last is not None and now - self.last > self.LOST_TIME:
+            self.reset()
+        self.last = now
+        blink = self.blink(now, x, y)
+
+        if blink:
+            self.walk = self.climb = None  # 瞬移不能把兩段平台連在一起
+        self.feed_climb(now, x, y)
+        self.feed_walk(now, x, y)
+        self.feed_link(now, x, y, blink)
+        self.prev = now, x, y
+
+    def blink(self, now, x, y):
+        """這一刻是瞬間移動就回傳方向 up／down／left／right，否則回傳空字串。"""
+        if self.prev is None:
+            return ""
+
+        t, px, py = self.prev
+        dx, dy = x - px, y - py
+        step = max(abs(dx), abs(dy))
+
+        if step < self.TELEPORT_STEP or step < self.TELEPORT_SPEED * (now - t):
+            return ""
+        if abs(dy) >= abs(dx):
+            return "up" if dy < 0 else "down"
+        return "left" if dx < 0 else "right"
+
+    def feed_link(self, now, x, y, blink):
+        rest = self.rest
+
+        if blink or rest is None or abs(y - rest["y"]) > 0.6:
+            if rest is not None and rest["solid"]:
+                self.leave = {
+                    "x": rest["x"], "y": rest["y"], "time": rest["time"],
+                    "peak": y, "blink": None, "count": 0,
+                }
+            if blink and self.leave is not None:
+                self.leave["blink"] = blink, now, self.prev[2]
+                self.leave["count"] += 1
+            rest = self.rest = {
+                "x": x, "y": y, "land": x, "since": now, "time": now, "solid": False,
+            }
+
+        if self.leave is not None:
+            self.leave["peak"] = min(self.leave["peak"], y)
+
+        rest["x"], rest["time"] = x, now
+
+        if not rest["solid"] and now - rest["since"] >= self.LAND_TIME:
+            rest["solid"] = True
+            leave, self.leave = self.leave, None
+            if leave is not None and rest["since"] - leave["time"] <= self.AIR_TIME:
+                self.add_link(leave, rest)
+
+    def add_link(self, leave, rest):
+        """整理一次離地到落地；dir 是起跳時按住的方向，aim 是瞬移的方向。"""
+        dx, dy = rest["land"] - leave["x"], rest["y"] - leave["y"]
+        air = rest["since"] - leave["time"]
+        rise = leave["y"] - leave["peak"]
+        side = 0 if abs(dx) < 1.5 else (1 if dx > 0 else -1)
+        link = {
+            "x": round(leave["x"], 1), "y": round(leave["y"], 1),
+            "to": [round(rest["land"], 1), round(rest["y"], 1)], "dir": side,
+        }
+
+        if abs(dy) < 2 and abs(dx) < 3:
+            return
+
+        if leave["blink"]:
+            aim, moment, before_y = leave["blink"]
+            delay = moment - leave["time"]
+            if aim == "down" or leave["count"] > 1:
+                return
+
+            jumped = leave["y"] - before_y >= 0.8
+            link.update(
+                kind="jump_teleport" if jumped else "teleport", aim=aim,
+                delay=round(delay, 2),
+            )
+        else:
+            if rise < 1.5:                 # 走出邊緣掉下去，不是跳躍
+                return
+            over = rest["y"] - leave["peak"] > 0.6
+            if dy <= -2 and not over and (dy < -5 or air > 0.7):
+                return                     # 只升不降，是爬繩
+            if dy > -2 and abs(dx) < 3:
+                return
+            link["kind"] = "jump"
+
+        self.links = [
+            k for k in self.links
+            if k["kind"] != link["kind"] or abs(k["x"] - link["x"]) > 4
+            or abs(k["y"] - link["y"]) > 2 or abs(k["to"][0] - link["to"][0]) > 6
+            or abs(k["to"][1] - link["to"][1]) > 2
+        ] + [link]
+
+    def feed_walk(self, now, x, y):
+        w = self.walk
+        if w is None or abs(y - w["y"]) > 0.6 or abs(x - w["x"]) > 6:
+            self.walk = {"y": y, "x": x, "x1": x, "x2": x, "since": now}
+            return
+
+        w["x"], w["x1"], w["x2"] = x, min(w["x1"], x), max(w["x2"], x)
+        if now - w["since"] < self.FLOOR_TIME or w["x2"] - w["x1"] < self.FLOOR_SPAN:
+            return
+
+        self.stand = w["y"]
+        self.add_floor(w["y"], w["x1"], w["x2"])
+
+        if self.climbed is not None:
+            rope_x, bottom, top = self.climbed
+            self.climbed = None
+            if abs(top - w["y"]) <= 2.5:
+                self.add_rope(rope_x, bottom, (x, w["y"]))
+
+    def feed_climb(self, now, x, y):
+        c = self.climb
+        if c is not None and abs(x - c["x"]) <= 1 and y <= c["top"] + 0.6:
+            if y >= c["y"] - 0.6:
+                c["since"] = now
+            if y < c["top"]:
+                c["top"], c["end"] = y, now
+            return
+
+        if c is not None:
+            rise, used = c["y"] - c["top"], c["end"] - c["since"]
+            if (
+                rise >= self.CLIMB_RISE and used >= rise / self.CLIMB_SPEED
+                and self.stand is not None and self.stand - c["top"] >= self.CLIMB_RISE
+            ):
+                self.climbed = c["x"], self.stand, c["top"]
+
+        self.climb = {"x": x, "y": y, "top": y, "since": now, "end": now}
+
+    def add_floor(self, y, x1, x2):
+        same = [
+            f for f in self.floors
+            if abs(f[0] - y) <= 1 and f[1] <= x2 + 1.5 and x1 <= f[2] + 1.5
+        ]
+        if not same:
+            log.info("[學習] 平台 %d：高度 %.1f", len(self.floors) + 1, y)
+
+        self.floors = [f for f in self.floors if f not in same] + [[
+            same[0][0] if same else y,
+            min([x1] + [f[1] for f in same]), max([x2] + [f[2] for f in same]),
+        ]]
+
+    def add_rope(self, x, y, top):
+        self.ropes = [
+            r for r in self.ropes if abs(r[0] - x) > 2 or abs(r[1] - y) > 2
+        ] + [(x, y, top)]
+        log.info(
+            "[學習] 繩子 %d：X=%.1f，從高度 %.1f 爬到 %.1f",
+            len(self.ropes), x, y, top[1],
+        )
+
+
+class NameFinder:
+    """用遊戲相同的字型畫出角色 ID，在畫面上找名字框。
+
+    五個中文字以上的 ID 只取最像的六成，名字被寵物名牌或特效蓋住一部分仍找得到；
+    較短或含英數字的 ID 特徵少、容易認錯，必須每一段都像才算。
+    """
+
+    FONT = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/simsun.ttc"
+    FONT_SIZE = 12
+    HEIGHT = 14
+    THRESHOLD = 0.55                       # 實測：正確 ID 可達 0.97，其他名字 0.48 以下
+    SHORT_THRESHOLD = 0.75                 # 只有一、兩段的短 ID 用較高門檻
+    KEEP = 0.6
+    NEAR = (260, 180)                      # 先搜尋上次位置附近的範圍（寬、高的一半）
+    FULL_INTERVAL = 0.4                    # 全畫面搜尋較慢，限制最短間隔秒數
+    BOTTOM = 0.92                          # 略過視窗最下方，狀態列也會顯示自己的 ID
+
+    def __init__(self, name):
+        from PIL import Image, ImageDraw, ImageFont
+
+        font = ImageFont.truetype(str(self.FONT), self.FONT_SIZE)
+        self.parts = []
+        self.width = 0
+        self.last = None
+        self.next_full = 0.0
+
+        for text in self.split(name, font):
+            width = round(font.getlength(text))
+            image = Image.new("L", (width, self.HEIGHT), 0)
+            draw = ImageDraw.Draw(image)
+            draw.fontmode = "1"            # 遊戲文字沒有反鋸齒
+            draw.text((0, 0), text, fill=255, font=font)
+            self.parts.append((self.width, np.array(image)))
+            self.width += width
+
+        count = len(self.parts)
+        self.keep = count
+        self.threshold = self.SHORT_THRESHOLD if count <= 2 else self.THRESHOLD
+
+        if not any(char.isascii() for char in name):
+            self.keep = min(count, max(4, int(np.ceil(count * self.KEEP))))
+
+    @staticmethod
+    def split(name, font):
+        """中文一字一段；英數字較窄，合併到約一個中文字寬才夠特徵。"""
+        parts, current = [], ""
+
+        for char in name:
+            current += char
+            if font.getlength(current) >= 12:
+                parts.append(current)
+                current = ""
+
+        if current.strip():
+            parts.append(current)
+        return parts
+
+    def search(self, gray):
+        """回傳 (分數, 名字中心 x, 中心 y)。"""
+        height, width = gray.shape
+        if height < self.HEIGHT or width < self.width:
+            return 0.0, 0, 0
+
+        span = width - self.width + 1
+        maps = np.stack([
+            cv2.matchTemplate(
+                gray[:, x:x + span + part.shape[1] - 1], part, cv2.TM_CCOEFF_NORMED
+            )
+            for x, part in self.parts
+        ])
+        drop = len(self.parts) - self.keep
+        total = maps.sum(axis=0)
+
+        if drop:                           # 扣掉最不像的幾段
+            total -= np.partition(maps, drop - 1, axis=0)[:drop].sum(axis=0)
+
+        _, score, _, (x, y) = cv2.minMaxLoc(total / self.keep)
+        return score, x + self.width / 2, y + self.HEIGHT / 2
+
+    def find(self, view):
+        """在遊戲視窗畫面中找名字，回傳中心點；找不到回傳 None。"""
+        view = view[:int(view.shape[0] * self.BOTTOM)]
+
+        if self.last is not None:
+            x, y = map(int, self.last)
+            left, top = max(0, x - self.NEAR[0]), max(0, y - self.NEAR[1])
+            part = view[top:y + self.NEAR[1], left:x + self.NEAR[0]]
+            score, px, py = self.search(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY))
+
+            if score >= self.threshold:
+                self.last = left + px, top + py
+                return self.last
+
+        now = time.monotonic()
+        if now < self.next_full:
+            return None
+
+        self.next_full = now + self.FULL_INTERVAL
+        score, px, py = self.search(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY))
+
+        if score < self.threshold:
+            return None
+
+        self.last = px, py
+        return self.last
+
+
+class PickupReader:
+    """讀遊戲右下角的「獲取物品。(名稱)」，確認真的撿到指定的道具。"""
+
+    AREA = (302, 248, 76)                  # 離視窗右緣、下緣（上端、下端）的距離
+    ROW = 14                               # 每行訊息的高度
+    MARGIN = 6                             # 最下面一行訊息下方的空白
+    SCORE = 0.8
+    FRESH = 215                            # 剛出現的訊息最亮，之後慢慢變暗
+
+    def __init__(self, name):
+        from PIL import Image, ImageDraw, ImageFont
+
+        font = ImageFont.truetype(str(NameFinder.FONT), NameFinder.FONT_SIZE)
+        image = Image.new("L", (round(font.getlength(name)), self.ROW), 0)
+        draw = ImageDraw.Draw(image)
+        draw.fontmode = "1"
+        draw.text((0, 0), name, fill=255, font=font)
+        self.text = np.array(image)
+        self.rows = {}                     # 上一次看到的 {第幾行（由下往上）: 亮度}
+        self.empty = 0
+
+    def lines(self, view):
+        """回傳 {第幾行（由下往上）: 亮度}。"""
+        h, w = view.shape[:2]
+        right, top, bottom = self.AREA
+        if h < top or w < right:
+            return {}
+
+        gray = cv2.cvtColor(view[h - top:h - bottom, w - right:], cv2.COLOR_BGR2GRAY)
+        result = cv2.matchTemplate(gray, self.text, cv2.TM_CCOEFF_NORMED)
+        found = {}
+
+        while True:
+            _, score, _, (x, y) = cv2.minMaxLoc(result)
+            if score < self.SCORE:
+                return found
+            part = gray[y:y + self.ROW, x:x + self.text.shape[1]]
+            row = round((gray.shape[0] - self.MARGIN - self.ROW - y) / self.ROW)
+            found[row] = float(part[self.text > 0].mean())
+            result[max(0, y - 8):y + 8] = 0
+
+    def new_items(self, view):
+        """回傳這次新撿到幾個；同一則訊息不重複計算。"""
+        rows = self.lines(view)
+
+        if not rows:                       # 偶爾一次沒讀到，不當成訊息消失
+            self.empty += 1
+            if self.empty >= 3:
+                self.rows = {}
+            return 0
+
+        self.empty = 0
+        count = 0
+        if self.rows:                      # 有新訊息時，舊的會往上推幾行
+            top = max(self.rows)
+            for shift in range(12):
+                if all(n - shift in self.rows or n > top + shift
+                       for n in rows if n >= shift):
+                    break
+            count = sum(n < shift and v >= self.FRESH for n, v in rows.items())
+        else:
+            count = sum(v >= self.FRESH for v in rows.values())
+
+        self.rows = rows
+        return count
+
+
+class LootScore:
+    """撿到加分、漏掉扣分，並記住每張地圖的每個平台，之後優先去書本多的地方。"""
+
+    def __init__(self, path=None):
+        self.path = path or LOG_DIR / "loot_scores.json"
+        self.maps = {}
+        self.picked = self.missed = 0      # 這次執行
+        self.climb_points = 0
+        self.saved = time.monotonic()
+
+        try:
+            self.maps = json.loads(self.path.read_text(encoding="utf-8"))["maps"]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log.warning("[計分] 無法讀取先前的分數，重新開始：%s", exc)
+
+    def map(self, name):
+        return self.maps.setdefault(name, {"minutes": 0.0, "floors": []})
+
+    def floor(self, name, floor):
+        """同一個平台的紀錄；平台範圍重新學過也認得。"""
+        middle = (floor["x1"] + floor["x2"]) / 2
+        floors = self.map(name)["floors"]
+        for item in floors:
+            if abs(item["y"] - floor["y"]) <= 1.5 and abs(item["x"] - middle) <= 8:
+                return item
+        floors.append({"y": floor["y"], "x": round(middle, 1), "picked": 0, "missed": 0})
+        return floors[-1]
+
+    def add(self, name, floor, kind, amount=1):
+        setattr(self, kind, getattr(self, kind) + amount)
+        if name and floor is not None:
+            item = self.floor(name, floor)
+            item[kind] = max(0, item[kind] + amount)
+        self.save()
+
+    def rate(self, name, floor):
+        """這個平台平均每分鐘出現幾本；資料還少時先當作普通。"""
+        if not name:
+            return 0.5
+        item = self.floor(name, floor)
+        return (item["picked"] + item["missed"] + 2) / (self.map(name)["minutes"] + 4)
+
+    def tick(self, name, seconds):
+        if name:
+            self.map(name)["minutes"] += min(seconds, 5) / 60
+        if time.monotonic() - self.saved > 60:
+            self.save()
+
+    def text(self):
+        return (
+            f"{self.picked - self.missed} 分（撿到 {self.picked}、漏掉 {self.missed}）"
+        )
+
+    # 起跳方式 (哪一側, 離繩子多遠) 的起始印象，相當於先前成功與失敗的次數；
+    # 來自實測：距離 4 幾乎都抓得到，距離 2 幾乎都抓不到
+    CLIMB_WAYS = {
+        (side, far): count
+        for far, count in ((4, (4, 0.4)), (3, (1.5, 1)), (5, (1.5, 1)), (6, (1, 1.5)))
+        for side in (1, -1)
+    } | {(0, 0): (0.8, 1)}
+    CLIMB_FADE = 0.9                       # 舊經驗慢慢淡掉，換裝備或速度改變時才跟得上
+
+    def rope(self, name, rope):
+        """同一條繩子的爬繩紀錄；座標差一點也認得。"""
+        ropes = self.map(name).setdefault("ropes", [])
+        for item in ropes:
+            if abs(item["x"] - rope["x"]) <= 2 and abs(item["y"] - rope["y"]) <= 2:
+                return item
+        ropes.append({
+            "x": rope["x"], "y": rope["y"], "points": 0, "fails": 0, "ways": {},
+        })
+        return ropes[-1]
+
+    def is_hard(self, name, rope):
+        """最近失敗過的繩子。"""
+        return any(c[1] >= 0.3 for c in self.rope(name, rope)["ways"].values())
+
+    @staticmethod
+    def climb_evidence(item, way, any_side=False):
+        """(成功, 失敗) 次數；走到定位會差 1 像素，所以相鄰距離的結果算一半。"""
+        good = bad = 0
+        for key, count in item["ways"].items():
+            side, far = map(int, key.split(","))
+            gap = abs(far - way[1])
+            if gap <= 1 and (any_side or side == way[0]):
+                good += count[0] / (1 + gap)
+                bad += count[1] / (1 + gap)
+        return good, bad
+
+    def climb_chance(self, name, rope, way):
+        """用這個方式起跳大約有多少機會成功（0～1）。"""
+        good, bad = self.CLIMB_WAYS[way]
+        mine = self.rope(name, rope)
+
+        # 其他繩子同樣距離的經驗也參考，但比不上這條繩子自己的
+        others = [
+            self.climb_evidence(item, way, True)
+            for item in self.map(name)["ropes"] if item is not mine
+        ]
+        total = sum(map(sum, others))
+        if total:
+            share = min(1, 3 / total)
+            good += share * sum(c[0] for c in others)
+            bad += share * sum(c[1] for c in others)
+
+        own = self.climb_evidence(mine, way)
+        good, bad = good + 2 * own[0], bad + 2 * own[1]
+        return good / (good + bad)
+
+    def climb_way(self, name, rope, near, tried):
+        """選最可能成功的起跳方式；這一趟剛失敗過的先換別種。"""
+        return max(self.CLIMB_WAYS, key=lambda way: (
+            self.climb_chance(name, rope, way)
+            - 0.3 * tried.count(way) - 0.05 * (way[0] == -near)
+        ))
+
+    def climbed(self, name, rope, way, success, first):
+        """記下從 way（哪一側, 實際距離）起跳的結果並計分，回傳加減的分數。"""
+        item = self.rope(name, rope)
+        count = item["ways"].setdefault(f"{way[0]},{way[1]}", [0, 0])
+        count[:] = [round(c * self.CLIMB_FADE, 3) for c in count]
+        count[0 if success else 1] += 1
+
+        if success:
+            item["fails"] = 0
+            points = 1 if first else 0
+        else:
+            item["fails"] += 1
+            points = -item["fails"]        # 同一條繩子連續失敗越多次扣越多
+
+        item["points"] += points
+        self.climb_points += points
+        self.save()
+        return points
+
+    def climb_cost(self, name, rope):
+        """這條繩子預計會多花幾秒：選路時難爬的繩子排後面，但不會永遠不去。"""
+        item = self.rope(name, rope)
+        chance = max(self.climb_chance(name, rope, w) for w in self.CLIMB_WAYS)
+        return min(4 * (1 / max(chance, 0.1) - 1) + 2 * item["fails"], 15)
+
+    def save(self):
+        self.saved = time.monotonic()
+        try:
+            self.path.parent.mkdir(exist_ok=True)
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(
+                json.dumps({"maps": self.maps}, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            os.replace(temp, self.path)
+        except OSError as exc:
+            log.warning("[計分] 存檔失敗：%s", exc)
+
+
+class LootDetector:
+    """只取 player 與 item，不處理怪物。"""
+
+    def __init__(self, options, vision):
+        self.options = options
+        self.vision = vision
+        self.model = None
+        self.name = None
+        self.finder = None
+        character = options["CHARACTER_NAME"].strip()
+
+        name_path = qa.resolve(options["NAME_IMAGE"])
+        self.own = None                    # 上次以名字找到自己的 (時間, 腳底座標)
+        self.name_time = time.monotonic()  # 上次找到自己的時間
+        self.minimap = None                # 由 LooterRunner 設定，用來推算自己的位置
+        self.player_model = None
+        self.heights = {}                  # 小地圖尺寸 -> [(小地圖 y, 腳底相對視窗的 y)]
+
+        if character and not NameFinder.FONT.is_file():
+            log.error("[定位] 這台電腦沒有 %s 字型，無法辨識角色 ID", NameFinder.FONT.name)
+
+        if character and NameFinder.FONT.is_file():
+            self.finder = NameFinder(character)
+            log.info("[定位] 以角色 ID「%s」辨識自己", character)
+        elif name_path.is_file():
+            self.name = qa.read_gray(name_path)
+            log.info("[定位] 使用名字錨點：%s", name_path.name)
+        else:
+            log.warning(
+                "[定位] 沒有設定 CHARACTER_NAME，改用 YOLO 的 player；"
+                "畫面上有其他玩家時可能認錯人"
+            )
+
+        path = qa.resolve(options["MODEL_PATH"])
+        if not path.is_file():
+            log.error("[撿物] 找不到模型 %s，撿物停用，只待命補 Buff", path.name)
+            return
+
+        from ultralytics import YOLO
+
+        model = YOLO(str(path))
+        if options["ITEM_CLASS"] not in model.names.values():
+            log.error(
+                "[撿物] 模型沒有「%s」類別（目前：%s），撿物停用，只待命補 Buff",
+                options["ITEM_CLASS"], list(model.names.values()),
+            )
+            return
+
+        self.model = model
+
+    @property
+    def can_loot(self):
+        return self.model is not None
+
+    def find_name(self, frame):
+        """回傳由名字框推算的腳底座標。"""
+        if self.finder is not None:
+            point = self.finder.find(self.vision.crop(frame))
+            if point is None:
+                return None
+
+            left, top = self.vision.origin()
+            return (
+                left + point[0],
+                top + point[1] - self.options["NAME_TO_FOOT_PX"],
+            )
+
+        if self.name is None:
+            return None
+
+        view = cv2.cvtColor(self.vision.crop(frame), cv2.COLOR_BGR2GRAY)
+        result = cv2.matchTemplate(view, self.name, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(result)
+
+        if score < self.options["NAME_THRESHOLD"]:
+            return None
+
+        left, top = self.vision.origin()
+        h, w = self.name.shape
+        return left + x + w / 2, top + y + h / 2 - self.options["NAME_TO_FOOT_PX"]
+
+    def see(self, frame):
+        """回傳 (腳底座標或 None, 道具底部中心點清單)，皆為畫面像素。"""
+        result = self.model.predict(
+            frame, conf=self.options["ITEM_CONFIDENCE"], verbose=False
+        )[0]
+        players, items = [], []
+        rect = self.vision.rect
+
+        for box in result.boxes:
+            x1, _, x2, y2 = box.xyxy[0].tolist()
+            point = ((x1 + x2) / 2, y2)
+
+            if rect and not (
+                rect[0] <= point[0] <= rect[2] and rect[1] <= point[1] <= rect[3]
+            ):
+                continue
+
+            label = result.names[int(box.cls[0])]
+            if label == self.options["ITEM_CLASS"]:
+                items.append(point)
+            elif label == qa.CONFIG["CLASS_PLAYER"]:
+                players.append((float(box.conf[0]), point))
+
+        foot = self.pick_self(self.find_name(frame), players)
+        if self.finder is not None and self.minimap is not None:
+            foot = self.use_minimap(frame, foot, players)
+        return foot, items
+
+    SCALE = 16                             # 小地圖 1 px 對應的畫面像素
+    EDGE = (20, 80)                        # 鏡頭在地圖左右兩端停住的位置（實測）
+    GUESS_X = 170                          # 推算位置和角色最多差多少；走動時鏡頭會落後約 140
+    GUESS_Y = 60
+    GUESS_EDGE = 60                        # 鏡頭停在地圖邊緣時，允許的誤差
+
+    def find_players(self, frame):
+        """撿物模型不擅長認角色，改用打怪的模型找；只在認不出自己時才用。"""
+        if self.player_model is None:
+            path = qa.resolve(qa.CONFIG["YOLO_MODEL_PATH"])
+            if not path.is_file():
+                return []
+            from ultralytics import YOLO
+
+            self.player_model = YOLO(str(path))
+
+        result = self.player_model.predict(frame, conf=0.6, verbose=False)[0]
+        x1, y1, x2, y2 = self.vision.rect
+        out = []
+        for box in result.boxes:
+            left, _, right, bottom = box.xyxy[0].tolist()
+            x = (left + right) / 2
+            if (
+                result.names[int(box.cls[0])] == qa.CONFIG["CLASS_PLAYER"]
+                and x1 <= x <= x2 and y1 <= bottom <= y2
+            ):
+                out.append((float(box.conf[0]), (x, bottom)))
+        return out
+
+    def sort_out(self, found, x, y, edge, pos, mates):
+        """分辨畫面上的角色是自己還是隊友，回傳自己的腳底座標；分不清楚回傳 None。
+
+        鏡頭落後時，自己和隊友在畫面上會一起偏移，所以可用小地圖上的相對位置核對。
+        """
+        limit = self.GUESS_EDGE if edge else self.GUESS_X
+
+        def offset(mate):
+            return (mate[0] - pos[0]) * self.SCALE, (mate[1] - pos[1]) * self.SCALE
+
+        def fits(point, dx, dy):
+            return abs(point[0] - x - dx) <= limit and (
+                y is None or abs(point[1] - y - dy) <= self.GUESS_Y
+            )
+
+        # 和隊友幾乎重疊時，認到哪一個都差不多
+        others = [o for o in map(offset, mates) if max(map(abs, o)) > 3 * self.SCALE]
+        mine = [p for p in found if fits(p, 0, 0)]
+        theirs = [(p, o) for p in found for o in others if fits(p, *o)]
+        sure = [p for p in mine if all(p is not q for q, _ in theirs)]
+
+        if sure:
+            return min(sure, key=lambda p: abs(p[0] - x))
+
+        for p in mine:                     # 兩個角色都看到了，用相對位置確認
+            for q, (dx, dy) in theirs:
+                if abs(q[0] - p[0] - dx) <= 40 and abs(q[1] - p[1] - dy) <= 40:
+                    return p
+
+        if len(others) == 1:               # 只看到隊友，由隊友反推自己
+            for q, (dx, dy) in theirs:
+                if all(q is not p for p in mine):
+                    return q[0] - dx, q[1] - dy
+        return None
+
+    def guess_x(self, map_x):
+        """由小地圖位置推算自己在視窗內的 x，並回傳鏡頭是否停在地圖邊緣。
+
+        鏡頭會跟著自己，到地圖兩端才停住。
+        """
+        width = self.vision.rect[2] - self.vision.rect[0]
+        x1, _, x2, _ = self.minimap.area
+        world = map_x * self.SCALE
+        right = max(self.EDGE[0], (x2 - x1) * self.SCALE - width - self.EDGE[1])
+        camera = world - width / 2
+        edge = camera < self.EDGE[0] - self.GUESS_X or camera > right + self.GUESS_X
+        return world - min(max(camera, self.EDGE[0]), right), edge
+
+    def use_minimap(self, frame, foot, players):
+        """名字被寵物名牌或特效蓋住時，改由小地圖的黃點認出自己。"""
+        if self.vision.rect is None:
+            return foot
+        pos = self.minimap.player_pos(frame)
+        if pos is None:
+            return foot
+
+        left, top = self.vision.origin()
+        known = self.heights.setdefault(self.minimap.map_key(), [])
+
+        if foot is not None:
+            if self.own is not None and self.own[0] == self.name_time:
+                known[:] = known[-60:] + [(pos[1], foot[1] - top)]
+            return foot
+
+        guess, edge = self.guess_x(pos[0])
+        x = left + guess
+        close = [h - (y - pos[1]) * self.SCALE for y, h in known if abs(y - pos[1]) <= 3]
+        y = top + float(np.median(close)) if close else None
+
+        mates = self.minimap.mates(frame)
+        found = [p for _, p in players]
+        foot = self.sort_out(found, x, y, edge, pos, mates)
+        if foot is None:
+            found += [p for _, p in self.find_players(frame)]
+            foot = self.sort_out(found, x, y, edge, pos, mates)
+
+        if foot is None:
+            if y is None or not edge:
+                return None
+            foot = x, y                    # 鏡頭停在地圖邊緣時，推算值就很準
+        elif y is None:
+            known.append((pos[1], foot[1] - top))
+        self.name_time = time.monotonic()
+        return foot
+
+    NEAR_SELF = 200                        # 名字被擋住時，多近的角色仍算自己
+    NEAR_SECONDS = 1.5
+
+    def pick_self(self, foot, players):
+        """決定哪一個角色是自己。
+
+        有設定名字時，模型抓到的可能是隊友，只有緊鄰剛才的位置才採用；否則寧可當作找不到。
+        """
+        now = time.monotonic()
+
+        if foot is not None:
+            self.own, self.name_time = (now, foot), now
+            return foot
+
+        if self.finder is None and self.name is None:
+            return max(players)[1] if players else None
+
+        if self.own is None or now - self.own[0] > self.NEAR_SECONDS:
+            return None
+
+        x, y = self.own[1]
+        near = [
+            p for _, p in players
+            if abs(p[0] - x) <= self.NEAR_SELF and abs(p[1] - y) <= self.NEAR_SELF
+        ]
+        if not near:
+            return None
+
+        foot = min(near, key=lambda p: abs(p[0] - x) + abs(p[1] - y))
+        self.own = self.own[0], foot       # 時間不更新，避免一路跟著隊友走
+        return foot
+
+    def missing_seconds(self):
+        """設定了角色 ID 卻連續幾秒在畫面上找不到。"""
+        return time.monotonic() - self.name_time if self.finder else 0
+
+
+class HelpWatch:
+    """撿物端監看主攻手負責補的技能，消失時請主攻手幫忙補。
+
+    主攻手有回應（沒在打菁英怪、沒暫停）才會過去；到旁邊後送出 ready 請他施放。
+    """
+
+    INTERVAL = 1.0
+    MISSING_CHECKS = 3
+    SEND_INTERVAL = 0.5
+    STALE = 5.0                            # 主攻手多久沒回應就先回去撿物
+
+    def __init__(self, cfg, settings, node, vision):
+        self.node = node
+        self.skills = {
+            b["name"]: b for b in settings["ATTACKER_BUFFS"] if b["enabled"]
+        }
+        self.retry_wait = settings["SUPPORT_RETRY_WAIT"]
+        self.threshold = cfg["BUFF_ICON_THRESHOLD"]
+        with_icon = [
+            b for b in self.skills.values()
+            if b.get("icon") and qa.resolve(b["icon"]).is_file()
+        ]
+        self.icons = (
+            WindowBuffIcons({**cfg, "BUFF_SKILLS": with_icon}, vision)
+            if with_icon else None
+        )
+        self.missing = dict.fromkeys(self.skills, 0)
+        self.expires = dict.fromkeys(self.skills, 0.0)
+        self.hold_until = dict.fromkeys(self.skills, 0.0)
+        self.next_scan = self.next_send = 0.0
+        self.clear()
+
+        for name in self.skills:
+            log.info(
+                "[連動] 請主攻手補 %s（%s）", name,
+                "看圖示" if self.uses_icon(name) else "沒有圖示檔，改用秒數倒數",
+            )
+
+    def clear(self):
+        self.want = self.req = self.target = None
+        self.ready = self.cast = 0
+
+    def uses_icon(self, name):
+        return self.icons is not None and name in self.icons.icons
+
+    def scan(self, frame, force=False):
+        now = time.monotonic()
+        if not force and now < self.next_scan:
+            return
+
+        self.next_scan = now + self.INTERVAL
+        scores = self.icons.scores(frame) if self.icons else {}
+
+        for name in self.skills:
+            present = (
+                scores[name] >= self.threshold if self.uses_icon(name)
+                else now < self.expires[name]
+            )
+            if present:
+                self.missing[name] = 0
+            elif not force:
+                self.missing[name] += 1
+
+        if self.want and not self.ready and not self.missing[self.want]:
+            self.clear()                   # 已經有了，不用再請求
+
+    def ask(self):
+        """缺技能時持續請求；重送可容忍 UDP 掉封包，主攻手也會回報最新位置。"""
+        now = time.monotonic()
+        if now < self.next_send or not self.node.connected:
+            return
+
+        if self.want is None:
+            for name in self.skills:
+                if (
+                    self.missing[name] >= self.MISSING_CHECKS
+                    and now >= self.hold_until[name]
+                ):
+                    self.want, self.req = name, uuid.uuid4().hex[:8]
+                    log.info("[連動] 缺少 %s，請主攻手幫忙補", name)
+                    break
+            else:
+                return
+
+        self.next_send = now + self.SEND_INTERVAL
+        self.node.send(
+            "REQUEST_HELP", skill=self.want, req=self.req, ready=self.ready
+        )
+
+    def receive(self, msg):
+        if self.want is None or msg.get("req") != self.req:
+            return
+
+        if msg["type"] == "HELP_POS":
+            self.target = {
+                "x": float(msg["x"]), "y": float(msg["y"]), "time": time.monotonic(),
+            }
+        elif msg["type"] == "HELP_CAST":
+            self.cast = max(self.cast, int(msg["n"]))
+            if self.target is not None:
+                self.target["time"] = time.monotonic()
+        elif msg["type"] == "HELP_DENY":
+            log.error("[連動] 主攻手那台沒有啟用「%s」", self.want)
+            self.give_up(60)
+
+    def give_up(self, seconds=None):
+        self.hold_until[self.want] = time.monotonic() + (seconds or self.retry_wait)
+        self.clear()
+
+    def where(self):
+        """主攻手的最新位置；沒有請求或對方沒回應時為 None。"""
+        if self.target and time.monotonic() - self.target["time"] > self.STALE:
+            self.target = None
+        return self.target
+
+
+class LooterRunner:
+    MAP_SCALE = 16                         # 小地圖 1 像素約等於畫面 16 像素
+    FLOOR_TOLERANCE = 2                    # 小地圖 Y 相差多少以內算同一層
+    FALL_PX = 2                            # 撿物時 Y 增加超過此值視為掉下平台
+    CLIMB_MIN = 3                          # 至少上升多少才算有爬到（濾掉原地跳躍）
+    TOP_STILL = 0.35                       # Y 連續幾秒不再減少視為到頂
+    GRAB_TIMEOUT = 4.0                     # 按住上鍵多久沒抓到繩子就重試
+    CLIMB_TRIES = 5                        # 一趟最多試幾次；起跳方式由 LootScore 依經驗挑選
+    SWING_TIME = 0.7                       # 側跳時按住方向鍵的秒數
+    SWING_TIMEOUT = 1.5                    # 側跳落地後還沒抓到就換下一次
+    CAST_TRIES = 3
+    CONFIRM_DELAY = 0.6
+    CONFIRM_TIME = 2.5
+    REQUEST_STALE = 8.0                    # 這麼久沒收到主攻手重送就放棄
+    WALK_TIMEOUT = 15.0
+    CLEAR_TIME = 1.0                       # 連續幾秒沒看到道具才算這層撿完
+    WALK_SPEED_PX = 150                    # 估計走路速度（畫面像素／秒），用來延長遠距離追逐
+    HALF_VIEW = 48                         # 畫面一半的寬度（小地圖像素）
+    REVIEW_SECONDS = 20                    # 地面同一側多久內看過就不再特地去看
+    MEMORY_SECONDS = 150                   # 還沒撿的道具記住幾秒
+    UNSEEN_SECONDS = 12                    # 該看得到的位置連續幾秒沒看到，才當作不見了
+    KNOWN_HITS = 3                         # 看到幾次才會特地過去，避免誤認白跑
+    SURE_HITS = 6                          # 看到幾次才列入漏撿計分
+    NEAR_PX = 250                          # 這麼近的道具一律順手撿，不為了別的平台放棄
+    ABOVE_RANGE = 30                       # 上方平台的落點離道具多近才算在正上方（小地圖像素）
+    PATROL_SECONDS = 180                   # 任何繩子超過這麼久沒爬，就優先去巡一次
+    STUCK_TIME = 0.6                       # 按住方向鍵多久沒動就重新按
+    STUCK_TRIES = 5                        # 連續幾次都沒動才算走不到
+
+    def __init__(self, cfg, settings, node):
+        self.options = settings["LOOTER"]
+        self.node = node
+        self.buffs = {
+            b["name"]: b for b in settings["SUPPORT_BUFFS"] if b["enabled"]
+        }
+        self.pickup = self.options["PICKUP_KEY"]
+        self.jump = self.options["JUMP_KEY"]
+        self.teleport = self.options["TELEPORT_KEY"].strip()
+        self.keys = Keys(
+            {"left", "right", "up", "down", self.pickup, self.jump}
+            | ({self.teleport} if self.teleport else set())
+            | {b["key"] for b in self.buffs.values()}
+            | {b["key"] for b in settings["SELF_BUFFS"] if b["enabled"]}
+        )
+        self.cfg = cfg
+        self.ropes = MapBook()
+        self.reader = None
+        self.score = LootScore()
+        self.ropes.climb_cost = lambda rope: self.score.climb_cost(self.map_name(), rope)
+        self.setup_senses(cfg, settings)
+
+        self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.pause_event.set()
+        self.record_event = threading.Event()
+        self.learn_event = threading.Event()
+        self.paused_by_popup = False
+        self.learner = None
+        self.learn_map = None              # 學習中的地圖名稱圖樣
+        self.away = 0                      # 學習中連續幾次看不到這張地圖
+        self.next_map_check = 0.0
+
+        self.pos = None
+        self.last_popup_check = 0.0
+        self.pending_popup = None
+        self.requests = {}
+        self.finished = set()
+        self.confirmed = set()
+        self.busy = False                  # 會合中或爬繩中，不被新的請求打斷
+        self.ignored = []                  # (世界 X, 樓層 Y, 到期時間)
+        self.failed = []                   # 追不到的位置 (世界 X, 樓層 Y)
+        # 還沒撿的道具 (世界 X, 小地圖 Y, 上次看到, 第一次看到, 看到幾次, 該看到卻沒看到的秒數)
+        self.elsewhere = []
+        self.gone = []                     # 算過漏撿的 (世界 X, 小地圖 Y, 時間, 平台)
+        self.last_look = time.monotonic()
+        self.last_tick = time.monotonic()
+        self.pick_count = 0                # 遊戲訊息確認撿到的數量
+        self.no_message = 0                # 連續幾次到了位置卻沒有撿取訊息
+        self.trip = False                  # 正要去別的平台撿書
+        self.patrolling = False
+        self.started = time.monotonic()
+        self.scanning = False              # 走動時是否順便找道具
+        self.spotted = 0
+        self.viewed = {-1: float("-inf"), 1: float("-inf")}   # 地面左右側上次看過的時間
+        self.last_shot = float("-inf")
+        self.state = None
+        self.test_climb = False
+        self.exit_side = {}                # 每條繩子到頂後往哪一側走
+        self.rope_top = {}                 # 每條繩子爬到過的最高處
+        self.visited = {}                  # 每個平台上次撿完的時間
+        self.edge_fails = {}               # 走不通的路線 (失敗次數, 可再試的時間)
+
+    def setup_senses(self, cfg, settings):
+        self.vision = WindowVision(cfg, settings["WINDOW_TITLE"])
+        self.minimap = WindowMinimap(cfg, settings["MINIMAP"], self.vision)
+        self.detector = LootDetector(self.options, self.vision)
+        self.detector.minimap = self.minimap
+        self.own = self.open_own_buffs(cfg, settings)
+        if self.node and any(b["enabled"] for b in settings["ATTACKER_BUFFS"]):
+            self.help = HelpWatch(cfg, settings, self.node, self.vision)
+
+        name = self.options["ITEM_NAME"].strip()
+        if name and NameFinder.FONT.is_file():
+            self.reader = PickupReader(name)
+            log.info("[計分] 以遊戲訊息「獲取物品。(%s)」確認撿到", name)
+
+    help = None                            # 請主攻手補的技能；沒有設定時為 None
+    own = None                             # 自己的輔助技能；沒有設定時為 None
+    CAST_DELAY = 1.0                       # 施放後的硬直秒數
+
+    def open_own_buffs(self, cfg, settings):
+        """自己的輔助技能沿用打怪那套判斷：看圖示補放，沒有圖示就用秒數。"""
+        skills = []
+        for buff in settings["SELF_BUFFS"]:
+            if not buff["enabled"]:
+                continue
+            icon = buff.get("icon", "")
+            if icon and not qa.resolve(icon).is_file():
+                log.warning("[輔助] 找不到 %s 的圖示檔，改用秒數", buff["name"])
+                icon = ""
+            log.info(
+                "[輔助] %s：%s", buff["name"], "看圖示補放" if icon else "用秒數補放"
+            )
+            skills.append({**buff, "icon": icon, "cast_delay": self.CAST_DELAY})
+
+        if not skills:
+            return None
+
+        cfg = {**cfg, "BUFF_SKILLS": skills}
+        own = qa.BuffManager(cfg)
+        own.icons = WindowBuffIcons(cfg, self.vision)
+        return own
+
+    def watch_own_buffs(self, frame):
+        if self.own is None:
+            return
+
+        self.own.update(frame)
+        if self.own.covered:               # 多個圖示同時不見，可能被測謊視窗蓋住
+            self.own.covered = False
+            self.pause_event.set()
+            self.pending_popup = (frame, None)
+            raise Interrupted
+
+    def cast_own_buff(self):
+        index = self.own.next_due()
+        if index is None:
+            return
+
+        own, skill = self.own, self.own.skills[index]
+        name, key = skill["name"], skill["key"]
+        self.busy = True                   # 施放途中不被別的請求打斷
+
+        try:
+            self.set_state("輔助技能")
+            self.settle()
+
+            if not own.has_icon(index):
+                log.info("[輔助] 施放 %s（按鍵 %s）", name, key)
+                self.keys.tap(key, 0.12)
+                own.mark_cast(index)
+                self.wait(self.CAST_DELAY)
+                return
+
+            total = self.cfg["BUFF_CAST_TRIES"]
+            early = own.active[index]
+            was_bright = early and own.is_bright(index)
+
+            for n in range(1, total + 1):
+                log.info("[輔助] 施放 %s（按鍵 %s，第 %d/%d 次）", name, key, n, total)
+                self.keys.tap(key, 0.12)
+                pressed = time.monotonic()
+
+                while time.monotonic() - pressed < self.cfg["BUFF_CONFIRM_TIME"]:
+                    self.wait(0.1)
+                    own.update(self.vision.last, force=True)
+                    if not own.active[index] or (early and not own.is_bright(index)):
+                        continue
+
+                    own.mark_cast(index, verified=not was_bright)
+                    log.info("[輔助] %s 施放成功", name)
+                    self.wait(max(0, self.CAST_DELAY - (time.monotonic() - pressed)))
+                    return
+
+            if early:
+                own.no_early[index] = True
+                log.warning("[輔助] %s 提早施放沒有成功，改等圖示消失再放", name)
+            else:
+                log.warning(
+                    "[輔助] %s 按了 %d 次都沒看到圖示，%.0f 秒後再試；"
+                    "請確認按鍵和圖示正確", name, total, own.mark_failed(index),
+                )
+        finally:
+            self.busy = False
+
+    # ----- 控制 -----
+    def toggle_pause(self):
+        if self.pause_event.is_set():
+            self.paused_by_popup = False
+            self.pause_event.clear()
+            log.info("恢復執行")
+        else:
+            self.pause_event.set()
+            log.info("已暫停")
+
+    def request_stop(self):
+        log.info("收到結束指令")
+        self.stop_event.set()
+
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            log.info("===== 切換狀態：%s =====", state)
+
+    def poll_link(self):
+        if self.node is None:
+            return
+
+        for msg in self.node.poll():
+            name, req = msg.get("skill"), msg.get("req")
+
+            if msg["type"].startswith("HELP_"):
+                if self.help is not None:
+                    self.help.receive(msg)
+            elif msg["type"] == "BUFF_CONFIRMED":
+                self.confirmed.add(req)
+            elif msg["type"] == "REQUEST_BUFF" and req in self.finished:
+                if req not in self.confirmed:   # 先前的放棄通知可能掉封包，補送
+                    self.node.send("BUFF_GIVEUP", skill=name, req=req)
+            elif msg["type"] == "REQUEST_BUFF":
+                if name not in self.buffs:
+                    self.finished.add(req)
+                    self.node.send("BUFF_GIVEUP", skill=name, req=req)
+                    log.error("[連動] 本機 SUPPORT_BUFFS 沒有啟用「%s」", name)
+                    continue
+
+                self.requests[name] = {
+                    "req": req, "x": float(msg["x"]), "y": float(msg["y"]),
+                    "time": time.monotonic(),
+                }
+
+        now = time.monotonic()
+        for name, item in list(self.requests.items()):
+            if now - item["time"] > self.REQUEST_STALE:
+                log.info("[連動] 主攻手不再請求 %s", name)
+                del self.requests[name]
+
+    def check(self):
+        if self.stop_event.is_set() or self.pause_event.is_set():
+            raise Interrupted
+
+        if self.record_event.is_set():
+            self.record_rope()
+
+        self.poll_link()
+
+        if self.requests and not self.busy:
+            raise BuffRequested
+
+        if self.own is not None and not self.busy and self.own.next_due() is not None:
+            raise OwnBuffDue
+
+        if self.help is not None:
+            self.help.ask()
+            if not self.busy and self.help.where() is not None:
+                raise HelpReady
+
+    def observe(self):
+        """擷取畫面、檢查驗證視窗並更新小地圖座標（讀不到時 self.pos 為 None）。"""
+        self.check()
+
+        if not self.vision.game_ready():   # 避免把按鍵打進其他程式
+            raise Interrupted
+
+        frame = self.vision.grab()
+        now = time.monotonic()
+
+        if now - self.last_popup_check >= self.cfg["POPUP_CHECK_INTERVAL"]:
+            self.last_popup_check = now
+            visible, score = self.vision.popup_visible(frame)
+
+            if visible:
+                self.pause_event.set()
+                self.pending_popup = (frame, score)
+                raise Interrupted
+
+        self.watch_own_buffs(frame)
+        if self.help is not None:
+            self.help.scan(frame)
+        self.pos = self.minimap.player_pos(frame)
+        self.sync_map(frame)
+        self.watch_pickups(frame)
+        return frame
+
+    def watch_pickups(self, frame):
+        now = time.monotonic()
+        self.score.tick(self.map_name(), now - self.last_tick)
+        self.last_tick = now
+
+        if self.reader is None:
+            return
+        for _ in range(self.reader.new_items(self.vision.crop(frame))):
+            self.pick_count += 1
+            self.no_message = 0
+            self.count_pick()
+
+    def map_name(self):
+        path = self.ropes.path
+        return path.stem if path is not None else ""
+
+    def floor_at(self, y, x):
+        return self.ropes.platform(self.minimap.map_key(), y, x)
+
+    def count_pick(self):
+        floor = None
+        if self.pos is not None:
+            x, y = self.pos
+            floor = self.floor_at(y, x)
+            near = [
+                e for e in self.elsewhere
+                if abs(e[0] - x * self.MAP_SCALE) <= 100 and abs(e[1] - y) <= 4
+            ]
+            if near:
+                self.elsewhere.remove(
+                    min(near, key=lambda e: abs(e[0] - x * self.MAP_SCALE))
+                )
+            else:                          # 訊息晚到，剛才已經先當成漏撿
+                self.undo_miss(x * self.MAP_SCALE, y, 100, 3)
+        self.score.add(self.map_name(), floor, "picked")
+        log.info("[計分] +1 撿到書本，目前 %s", self.score.text())
+
+    def count_miss(self, entry):
+        """看清楚過的道具沒撿到就不見了。"""
+        if len(entry) < 5 or entry[4] < self.SURE_HITS:
+            return
+        floor = self.floor_at(entry[1], entry[0] / self.MAP_SCALE)
+        if floor is None and self.ropes.lowest(self.minimap.map_key()) is not None:
+            return                         # 不在任何平台上：剛噴出還在半空的道具
+        self.gone = self.gone[-20:] + [(*entry[:2], time.monotonic(), floor)]
+        self.score.add(self.map_name(), floor, "missed")
+        log.info(
+            "[計分] -1 漏掉書本（X=%.0f、高度 %.0f），目前 %s",
+            entry[0] / self.MAP_SCALE, entry[1], self.score.text(),
+        )
+
+    def sync_map(self, frame, now=False):
+        """每半秒看一次地圖名稱，換了地圖就載入那張的路線並清掉舊地圖的記憶。"""
+        if not now and time.monotonic() < self.next_map_check:
+            return
+
+        self.next_map_check = time.monotonic() + 0.5
+        title = self.minimap.map_title(frame)
+
+        if self.ropes.sync(title) or now and self.ropes.sync(title):
+            self.ignored, self.failed, self.elsewhere = [], [], []
+            self.gone = []
+            self.exit_side, self.rope_top = {}, {}
+            self.visited, self.edge_fails = {}, {}
+            self.viewed = {-1: float("-inf"), 1: float("-inf")}
+            self.started = time.monotonic()
+
+    # ----- 學習路線 -----
+    def request_learning(self):
+        """開始學習時先暫停程式，讓玩家自己操作角色。"""
+        self.pause_event.set()
+        self.learn_event.set()
+
+    def toggle_learning(self):
+        self.learn_event.clear()
+
+        if self.learner is not None:
+            self.finish_learning()
+            return
+
+        frame = self.vision.grab()
+        self.pos = self.minimap.player_pos(frame)
+        self.sync_map(frame, now=True)
+
+        if self.pos is None or self.minimap.map_title(frame) is None:
+            log.warning("[學習] 讀不到小地圖或地圖名稱，請展開小地圖並切到遊戲視窗")
+            return
+
+        self.keys.release_all()
+        self.learner = RouteLearner(self.minimap.map_key())
+        self.learn_map = self.ropes.title[0]
+        log.info(
+            "[學習] 開始記錄「%s」：每個平台用走的走完整段，每條繩子爬一次，"
+            "要用跳的或瞬移的地方也做一次；"
+            "再按一次 %s 存檔", self.ropes.name, self.options["LEARN_KEY"].upper(),
+        )
+
+    def learn_tick(self):
+        if not self.vision.game_ready():
+            return
+
+        frame = self.vision.grab()
+        pos = self.minimap.player_pos(frame)
+        title = self.minimap.map_title(frame)
+
+        # 換了地圖就把目前學到的存起來，不把兩張地圖的軌跡混在一起
+        if title is None or self.ropes.similar(title[0], self.learn_map) < 0.85:
+            self.away += 1
+            if self.away >= 20:
+                log.info("[學習] 已離開這張地圖，先存檔結束")
+                self.finish_learning()
+            return
+
+        self.away = 0
+        if pos is not None:
+            self.learner.feed(time.monotonic(), *pos)
+
+    def finish_learning(self):
+        learner, self.learner = self.learner, None
+        self.away = 0
+
+        if not learner.floors and not learner.ropes:
+            log.warning("[學習] 沒有學到任何平台或繩子，沒有存檔")
+            return
+
+        self.ropes.learn(
+            learner.map_key, learner.ropes, learner.floors, learner.links
+        )
+        self.visited, self.edge_fails = {}, {}
+        blinks = sum("teleport" in k["kind"] for k in self.ropes.links)
+        log.info(
+            "[學習] 已存到「%s」：目前共 %d 個平台、%d 條繩子、%d 個跳躍點、%d 個瞬移點",
+            self.ropes.name, len(self.ropes.floors), len(self.ropes.ropes),
+            len(self.ropes.links) - blinks, blinks,
+        )
+        if blinks and not self.teleport:
+            log.warning("[學習] 還沒設定 TELEPORT_KEY，瞬移點暫時不會使用")
+
+    def here(self):
+        deadline = time.monotonic() + 2
+
+        while time.monotonic() < deadline:
+            self.observe()
+            if self.pos is not None:
+                return self.pos
+            time.sleep(0.02)
+
+        raise LostPosition
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+
+        while True:
+            self.observe()
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                return
+            time.sleep(min(remain, 0.03))
+
+    def fail_shot(self, reason, target=None):
+        now = time.monotonic()
+        if now - self.last_shot < 5:
+            return
+
+        self.last_shot = now
+        lines, marks = [reason], []
+        left, top = self.vision.origin()
+        area = self.minimap.area
+
+        for label, point, color in (
+            ("me", self.pos, (0, 255, 0)), ("target", target, (0, 0, 255)),
+        ):
+            if point is None:
+                lines.append(f"{label}: unknown")
+                continue
+
+            lines.append(f"{label}: ({point[0]:.1f}, {point[1]:.1f})")
+            if area is not None:
+                marks.append((
+                    left + area[0] + point[0], top + area[1] + point[1],
+                    label, color,
+                ))
+
+        try:
+            # 只存遊戲視窗，不拍到桌面上的其他程式
+            frame = self.vision.last
+            part = frame if frame is None else self.vision.crop(frame)
+            if part is not frame:
+                marks = [(x - left, y - top, label, c) for x, y, label, c in marks]
+                left = top = 0
+            save_fail_shot(part, lines, (left, top), marks)
+        except Exception as exc:
+            log.error("[除錯] 截圖失敗：%s", exc)
+
+    def record_rope(self):
+        self.record_event.clear()
+        frame = self.vision.grab()
+        pos = self.minimap.player_pos(frame)
+        self.sync_map(frame, now=True)
+
+        if pos is None or self.minimap.map_title(frame) is None:
+            log.warning("[繩子] 讀不到小地圖黃點或地圖名稱，沒有記錄")
+            return
+
+        self.ropes.add(self.minimap.map_key(), *pos)
+        log.info(
+            "[繩子] 已記錄繩底 (%.1f, %.1f)，共 %d 條", *pos, len(self.ropes.ropes)
+        )
+
+    # ----- 移動 -----
+    def settle(self, limit=3.0):
+        """等 Y 座標穩定 0.3 秒，回傳站穩後的座標。"""
+        start = still = time.monotonic()
+        last = self.here()
+
+        while time.monotonic() - start < limit:
+            pos = self.here()
+            now = time.monotonic()
+
+            if abs(pos[1] - last[1]) > 0.5:
+                last, still = pos, now
+            elif now - still >= 0.3:
+                return pos
+
+            time.sleep(0.02)
+
+        return self.here()
+
+    def walk_to(self, target_x, tolerance):
+        """走到 target_x；距離小於 3 時改用短按微調。離開原本樓層或被擋住回傳 False。"""
+        deadline = time.monotonic() + self.WALK_TIMEOUT
+        floor_y = self.here()[1]
+        last_x, last_change = self.pos[0], time.monotonic()
+        stuck = 0
+        jumped = False
+
+        try:
+            while time.monotonic() < deadline:
+                x, y = self.here()
+                now = time.monotonic()
+                diff = target_x - x
+                direction = 1 if diff > 0 else -1
+
+                if y - floor_y > self.FALL_PX and not jumped:
+                    log.info("[移動] 走動途中掉到下一層")
+                    return False
+
+                if abs(diff) <= tolerance:
+                    if "left" not in self.keys.held and "right" not in self.keys.held:
+                        return True
+                    self.keys.walk(0)      # 停穩後再確認一次，避免滑過頭
+                    self.wait(0.2)
+                    continue
+
+                if abs(x - last_x) >= 0.8:
+                    last_x, last_change, stuck = x, now, 0
+                elif now - last_change > self.STUCK_TIME:
+                    stuck += 1
+                    if stuck > self.STUCK_TRIES:
+                        return False
+
+                    # 遊戲可能漏掉按住的方向鍵，先放開再重新按
+                    last_change = now
+                    self.keys.walk(0)
+                    time.sleep(0.03)
+                    self.keys.walk(direction)
+
+                    if stuck % 2 == 0:     # 仍不動：可能被擋住或掛在繩子上
+                        jumped = True
+                        self.keys.tap(self.jump)
+                    continue
+
+                if abs(diff) < 3:
+                    self.keys.walk(0)
+                    self.keys.tap("right" if diff > 0 else "left")
+                    self.wait(0.15)
+                else:
+                    self.keys.walk(direction)
+                    self.look_for_items()
+                    time.sleep(0.01)
+        finally:
+            self.keys.walk(0)
+
+        return False
+
+    def step_aside(self, sides, distance=3):
+        """往旁邊走一小步，回傳走得動的方向；兩邊都走不動（掛在繩子上）回傳 0。"""
+        for side in sides:
+            start_x = self.here()[0]
+            began = time.monotonic()
+            moved = 0
+
+            try:
+                self.keys.walk(side)
+                while moved < distance:
+                    moved = abs(self.here()[0] - start_x)
+                    spent = time.monotonic() - began
+                    if spent > 1.5 or (spent > 0.5 and moved < 1):
+                        break
+                    time.sleep(0.01)
+            finally:
+                self.keys.walk(0)
+
+            if moved >= 1.5:
+                return side
+
+        return 0
+
+    def leave_rope(self):
+        """掛在繩子上時，按住方向再跳才能離開。"""
+        try:
+            self.keys.walk(1)
+            time.sleep(0.05)
+            self.keys.tap(self.jump, 0.08)
+            self.wait(0.3)
+        finally:
+            self.keys.walk(0)
+
+        return self.settle()
+
+    def climb(self, rope):
+        """對齊繩子並爬到頂，走離繩子站穩後回傳 True。"""
+        self.set_state("爬繩換層")
+
+        x, base = self.here()
+        near = -1 if x < rope["x"] else 1
+
+        name = self.map_name()
+        tried = []
+
+        for attempt in range(1, self.CLIMB_TRIES + 1):
+            way = side, far = self.score.climb_way(name, rope, near, tried)
+            tried.append(way)
+            reached = self.walk_to(rope["x"] + side * far, 1)
+            self.ropes.mark(rope)          # 途中改去撿道具時不算爬過
+
+            if not reached:
+                log.warning("[爬繩] 走不到繩子 X=%.1f", rope["x"])
+                self.fail_shot("cannot reach rope", (rope["x"], rope["y"]))
+                return False
+
+            if side == 0 and self.pos and abs(self.pos[0] - rope["x"]) >= 0.8:
+                continue                   # 差一格時原地跳抓不到，直接改側跳
+
+            if side and self.score.is_hard(name, rope):
+                self.line_up(rope["x"] + side * far)
+            stood = abs((self.pos or self.here())[0] - rope["x"])
+            used = side, round(stood + 0.01) if side else 0
+            was_busy, self.busy = self.busy, True   # 掛在繩子上時不處理請求
+            try:
+                done = self.climb_to_top(rope, side)
+                if done:
+                    self.ropes.mark(rope)
+            finally:
+                self.busy = was_busy
+
+            # 沒爬到頂也可能其實已經站在上面，不要再跳回去
+            done = done or base - self.here()[1] >= self.CLIMB_MIN
+            points = self.score.climbed(name, rope, used, done, attempt == 1)
+            if done:
+                log.info(
+                    "[計分] 爬繩%s，爬繩目前 %d 分",
+                    "一次成功 +1" if attempt == 1 else f"第 {attempt} 次才成功",
+                    self.score.climb_points,
+                )
+                return True
+
+            log.warning(
+                "[計分] %d 第 %d/%d 次沒有爬上去（X=%.1f、%s距離 %d），下次改用別的方式；"
+                "爬繩目前 %d 分", points, attempt, self.CLIMB_TRIES, rope["x"],
+                {0: "原地", -1: "左側", 1: "右側"}[side], used[1], self.score.climb_points,
+            )
+
+        self.fail_shot("rope grab failed", (rope["x"], rope["y"]))
+        return False
+
+    def line_up(self, target_x):
+        """失敗過的繩子要站得更準：一小步一小步靠近，最多 6 步，站不準也照跳。"""
+        for _ in range(6):
+            diff = target_x - self.here()[0]
+            if abs(diff) < 0.6:
+                return
+            self.keys.tap("right" if diff > 0 else "left")
+            self.wait(0.15)
+
+    def climb_to_top(self, rope, swing):
+        start_y = self.settle()[1]
+        log.info(
+            "[爬繩] 爬 X=%.1f 的繩子（%s），起點 (%.1f, %.1f)", rope["x"],
+            {0: "原地跳", -1: "從左側跳", 1: "從右側跳"}[swing],
+            self.pos[0], start_y,
+        )
+
+        if not self.climb_once(start_y, jump=True, swing=swing):
+            self.fail_shot("rope grab failed", (rope["x"], rope["y"]))
+            return False
+
+        ident = self.ropes.ident(rope)
+        side = self.exit_side.get(ident, 1)
+
+        for _ in range(4):
+            stop_y = self.here()[1]
+            moved = self.step_aside((side, -side))
+
+            if moved:
+                x, y = self.settle()
+                top = self.rope_top.get(ident)
+
+                if y - stop_y <= self.FLOOR_TOLERANCE:
+                    self.rope_top[ident] = min(stop_y, top or stop_y)
+                elif top is None or stop_y - top <= self.FLOOR_TOLERANCE:
+                    # 到頂後往這側走卻掉下去：這側是空的，下次改走另一側
+                    self.exit_side[ident] = -moved
+                    log.info("[爬繩] 這一側是空的，下次改走另一側")
+                else:
+                    log.info("[爬繩] 還沒到頂就掉下繩子")
+
+                if start_y - y < self.CLIMB_MIN:
+                    return False
+
+                self.ropes.set_top(rope, x, y)
+                log.info("[爬繩] 已站上平台，小地圖 (%.1f, %.1f)", x, y)
+                return True
+
+            log.info("[爬繩] Y=%.1f 停頓但還在繩子上，繼續往上爬", stop_y)
+            self.climb_once(start_y, jump=False)
+
+        self.fail_shot("stuck on rope", (rope["x"], rope["y"]))
+        self.leave_rope()
+        return False
+
+    def climb_once(self, start_y, jump, swing=0):
+        """按住上鍵直到 Y 不再減少；沒抓到繩子回傳 False。
+
+        swing 不為 0 時，從該側按住方向鍵朝繩子跳。
+        """
+        timeout = self.SWING_TIMEOUT if swing else self.GRAB_TIMEOUT
+        best = self.here()[1]
+        began = changed = time.monotonic()
+
+        try:
+            with self.keys.hold("up"):
+                if swing:
+                    self.keys.walk(-swing)
+                if jump:
+                    self.keys.tap(self.jump)
+
+                while True:
+                    y = self.here()[1]
+                    now = time.monotonic()
+
+                    if swing and now - began >= self.SWING_TIME:
+                        self.keys.walk(0)
+
+                    if y < best - 0.3:
+                        best, changed = y, now
+
+                    risen = start_y - y
+
+                    if (
+                        now - changed >= self.TOP_STILL
+                        and risen >= self.CLIMB_MIN
+                    ):
+                        return True
+
+                    if risen < self.CLIMB_MIN and now - began >= timeout:
+                        return False
+
+                    if now - began > 30:
+                        return False
+
+                    time.sleep(0.01)
+        finally:
+            self.keys.walk(0)
+
+    def drop_down(self):
+        """下＋跳降到下一層，成功回傳 True。"""
+        self.set_state("下跳換層")
+        x, start_y = self.settle()
+        map_key = self.minimap.map_key()
+
+        # 站在繩子頂端按下鍵會抓住繩子而不是下跳，所以先走離繩子
+        if any(
+            self.ropes.same_map(r["map"], map_key) and abs(r["x"] - x) <= 2
+            for r in self.ropes.ropes
+        ) and not self.step_aside((1, -1)):
+            log.info("[下跳] 還掛在繩子上，先跳離繩子")
+            self.leave_rope()
+
+        before = self.settle()
+        if before[1] - start_y > self.FLOOR_TOLERANCE:
+            return True                    # 走離或跳離繩子時已經到下一層
+
+        with self.keys.hold("down"):
+            time.sleep(0.08)
+            self.keys.tap(self.jump, 0.08)
+
+        self.wait(0.4)
+        after = self.settle()
+
+        if after[1] - start_y > self.FLOOR_TOLERANCE:
+            return True
+
+        log.info(
+            "[下跳] 沒有下去：(%.1f, %.1f) → (%.1f, %.1f)", *before, *after
+        )
+        return False
+
+    # ----- 撿物 -----
+    def world_x(self, item, foot):
+        return self.pos[0] * self.MAP_SCALE + item[0] - foot[0]
+
+    def same_floor(self, items, foot):
+        limit = self.options["SAME_FLOOR_PX"]
+        return [i for i in items if abs(i[1] - foot[1]) <= limit]
+
+    def is_ignored(self, world, floor_y):
+        return any(
+            abs(world - x) <= 60 and abs(floor_y - y) <= self.FLOOR_TOLERANCE
+            for x, y, _ in self.ignored
+        )
+
+    def ignore(self, world, floor_y):
+        """暫時忽略追不到的道具；同一處一再失敗就忽略更久，避免一直折返。"""
+        times = sum(
+            abs(world - x) <= 60 and abs(floor_y - y) <= self.FLOOR_TOLERANCE
+            for x, y in self.failed
+        )
+        self.failed = self.failed[-30:] + [(world, floor_y)]
+        seconds = self.options["IGNORE_SECONDS"] * 3 ** min(times, 3)
+        self.ignored.append((world, floor_y, time.monotonic() + seconds))
+
+    def find_targets(self, frame):
+        """回傳 (腳底座標, 同層可撿的道具)，並記住別層看到的道具。"""
+        foot, items = self.detector.see(frame)
+        now = time.monotonic()
+        self.ignored = [i for i in self.ignored if i[2] > now]
+
+        if foot is None or self.pos is None:
+            return foot, []
+
+        y = self.pos[1]
+        same = [
+            i for i in self.same_floor(items, foot)
+            if not self.blocked(self.world_x(i, foot), y)
+        ]
+        targets = [
+            i for i in same if not self.is_ignored(self.world_x(i, foot), y)
+        ]
+        self.remember([
+            (self.world_x(i, foot), y + (i[1] - foot[1]) / self.MAP_SCALE)
+            for i in items
+        ], foot)
+        return foot, targets
+
+    def remember(self, seen, foot):
+        """更新還沒撿的道具；一直沒看到的就移除，看清楚過的算漏撿。"""
+        now = time.monotonic()
+        step, self.last_look = min(now - self.last_look, 0.3), now
+        old, new = list(self.elsewhere), []
+
+        for x, y in seen:
+            same = [e for e in old if abs(e[0] - x) <= 60 and abs(e[1] - y) <= 3]
+            if same:
+                entry = min(same, key=lambda e: abs(e[0] - x))
+                old = [e for e in old if e not in same]
+                first = min(e[3] if len(e) > 3 else e[2] for e in same)
+                hits = max(e[4] if len(e) > 4 else self.SURE_HITS for e in same)
+                new.append((x, y, now, first, hits + 1, 0.0))
+                continue
+            if any(abs(e[0] - x) <= 60 and abs(e[1] - y) <= 3 for e in new):
+                continue
+            new.append((x, y, now, now, 1, 0.0))
+            self.undo_miss(x, y)
+
+        for e in old:
+            hidden = e[5] if len(e) > 5 else 0.0
+            if self.in_view(e, foot):
+                hidden += step
+            few = len(e) > 4 and e[4] < self.KNOWN_HITS
+            if (
+                hidden > (2 if few else self.UNSEEN_SECONDS)
+                or now - e[2] >= self.MEMORY_SECONDS
+            ):
+                self.count_miss(e)
+            else:
+                new.append((*e[:3], *(e[3:5] or (e[2], self.KNOWN_HITS)), hidden))
+
+        self.elsewhere = new
+
+    def undo_miss(self, x, y, reach=40, seconds=60):
+        """先前只是被怪物擋住，又看到了就把扣的分還回來。"""
+        for item in self.gone:
+            if (
+                abs(item[0] - x) <= reach and abs(item[1] - y) <= 2
+                and time.monotonic() - item[2] < seconds
+            ):
+                self.gone.remove(item)
+                self.score.add(self.map_name(), item[3], "missed", -1)
+                return
+
+    def in_view(self, entry, foot):
+        rect = self.vision.rect
+        if not rect or foot is None or self.pos is None:
+            return False
+        x = foot[0] + entry[0] - self.pos[0] * self.MAP_SCALE
+        y = foot[1] + (entry[1] - self.pos[1]) * self.MAP_SCALE
+        return (
+            rect[0] + 60 < x < rect[2] - 60 and rect[1] + 170 < y < rect[3] - 90
+        )
+
+    def blocked(self, world, y):
+        """道具雖然同高，但在另一個平台上。"""
+        return self.ropes.blocked(
+            self.minimap.map_key(), y, self.pos[0], world / self.MAP_SCALE
+        )
+
+    def remembered(self, y):
+        """這個平台上記得、但現在畫面上沒辨識到的道具，由近到遠。"""
+        now = time.monotonic()
+        here = self.pos[0] * self.MAP_SCALE
+        return sorted(
+            (
+                e for e in self.elsewhere
+                if now - e[2] < self.MEMORY_SECONDS and abs(e[1] - y) <= 2.5
+                and not self.is_ignored(e[0], y) and not self.blocked(e[0], y)
+            ),
+            key=lambda e: abs(e[0] - here),
+        )
+
+    def forget(self, world, y):
+        self.elsewhere = [
+            e for e in self.elsewhere
+            if abs(e[0] - world) > 60 or abs(e[1] - y) > 3
+        ]
+
+    def look_for_items(self):
+        """走動時順便找道具；連續兩幀看到才停下，避免單幀誤判。"""
+        if not self.scanning or self.busy or self.pos is None:
+            return
+
+        self.note_view()
+        foot, targets = self.find_targets(self.vision.last)
+        if self.trip:                      # 正要去撿別的平台的書，只順手撿近的
+            targets = [i for i in targets if abs(i[0] - foot[0]) <= self.NEAR_PX]
+        self.spotted = self.spotted + 1 if targets else 0
+
+        if self.patrolling and not targets and self.book_plan():
+            log.info("[撿物] 巡視時看到平台上有書本，先過去")
+            raise ItemSpotted
+
+        if self.spotted >= 2:
+            self.spotted = 0
+            log.info("[撿物] 途中看到道具，先去撿")
+            raise ItemSpotted
+
+    def on_ground(self):
+        """是否站在最底層（以記錄的繩底與平台中最低的為準）。"""
+        key = self.minimap.map_key()
+        bases = [
+            r["y"] for r in self.ropes.ropes if self.ropes.same_map(r["map"], key)
+        ]
+        lowest = self.ropes.lowest(key)
+        if lowest is not None:
+            bases.append(lowest)
+        return bool(bases) and self.pos is not None and (
+            self.pos[1] >= max(bases) - self.FLOOR_TOLERANCE
+        )
+
+    def ground_range(self):
+        """站在最底層時，回傳能看到地圖左右邊緣的 X 範圍；其他樓層回傳 None。"""
+        if not self.on_ground():
+            return None
+
+        key = self.minimap.map_key()
+        width = int(key.split("x")[0])
+        low, high = self.HALF_VIEW, width - self.HALF_VIEW
+        floor = self.ropes.platform(key, self.pos[1], self.pos[0])
+
+        if floor is not None:              # 不走出目前的平台
+            low, high = max(low, floor["x1"] + 2), min(high, floor["x2"] - 2)
+        return (low, high) if low < high else None
+
+    def note_view(self):
+        area = self.ground_range()
+        if area is None:
+            return
+
+        if self.pos[0] <= area[0] + 2:
+            self.viewed[-1] = time.monotonic()
+        if self.pos[0] >= area[1] - 2:
+            self.viewed[1] = time.monotonic()
+
+    def patrol_ground(self):
+        """地圖比畫面寬，在地面時走到兩側看過，途中看到道具會先去撿。"""
+        self.here()
+        area = self.ground_range()
+        if area is None:
+            return
+
+        self.note_view()
+        if self.book_plan():               # 平台上已經有書本在等，不先走完地面
+            return
+
+        sides = sorted((-1, 1), key=lambda d: abs(area[d > 0] - self.pos[0]))
+        floor = self.floor_at(self.pos[1], self.pos[0])
+
+        for side in sides:
+            idle = time.monotonic() - max(self.viewed[side], self.started - 60)
+            if idle <= self.REVIEW_SECONDS:
+                continue
+
+            if floor is not None:          # 去平台比較划算就不走
+                best = max((p[0] for p in self.rank_plans()), default=0)
+                walk = abs(area[side > 0] - self.pos[0]) / 9
+                rate = self.score.rate(self.map_name(), floor) / 2
+                if rate * min(idle, 120) / 60 / (walk + 4) < best:
+                    continue
+
+            self.set_state("巡視地面")
+            self.patrolling = True
+            try:
+                self.walk_to(area[side > 0], 2)
+            finally:
+                self.patrolling = False
+            self.viewed[side] = time.monotonic()
+
+    PASS_TIME = 0.7                        # 路過的平台看這麼久沒有道具就繼續走
+
+    def sweep(self):
+        """清空目前樓層；回傳 clean（撿完）或 fell（掉到別層）。"""
+        self.set_state("撿道具")
+        floor_y = self.settle()[1]
+        quiet = time.monotonic()
+        lost = 0
+        idle = True                        # 這一輪還沒追過任何道具
+
+        while time.monotonic() - quiet < self.CLEAR_TIME:
+            frame = self.observe()
+            if self.pos is None:
+                self.here()
+                continue
+
+            if self.pos[1] - floor_y > self.FALL_PX:
+                return "fell"
+
+            foot, targets = self.find_targets(frame)
+            lost = 0 if foot else lost + 1
+            if lost == 5:
+                log.warning(
+                    "[撿物] 畫面上找不到角色「%s」，請確認 ID 完全正確、名字沒有被視窗蓋住",
+                    self.options["CHARACTER_NAME"] or "自己",
+                )
+
+            targets = [
+                i for i in targets if not self.better_elsewhere(self.world_x(i, foot))
+            ]
+
+            if not targets:
+                known = [
+                    e for e in self.remembered(floor_y) if not self.better_elsewhere(e[0])
+                ]
+
+                if known and time.monotonic() - quiet > 0.3:
+                    world = known[0][0]
+                    log.info(
+                        "[撿物] 去撿先前看到的道具：距離 %.0f px",
+                        world - self.pos[0] * self.MAP_SCALE,
+                    )
+                    if self.chase(world, floor_y, sure=True) == "fell":
+                        return "fell"
+                    quiet, idle = time.monotonic(), False
+                elif (
+                    idle and time.monotonic() - quiet > self.PASS_TIME
+                    and self.book_plan()
+                ):
+                    break                  # 只是路過，別的平台有書在等
+
+                time.sleep(0.03)
+                continue
+
+            target = min(targets, key=lambda i: abs(i[0] - foot[0]))
+            log.info(
+                "[撿物] 鎖定道具：距離 %.0f px（同層共 %d 個）",
+                target[0] - foot[0], len(targets),
+            )
+
+            if self.chase(self.world_x(target, foot), floor_y) == "fell":
+                return "fell"
+
+            quiet, idle = time.monotonic(), False
+
+        floor = self.pos and self.ropes.platform(
+            self.minimap.map_key(), self.pos[1], self.pos[0]
+        )
+        if floor:
+            self.visited[self.floor_id(floor)] = time.monotonic()
+        return "clean"
+
+    def chase(self, world, floor_y, sure=False):
+        """撿一個道具；沒撿到而且還在的會留在記憶中，之後再來。"""
+        result, world = self.chase_item(world, floor_y, sure)
+        if result == "gone":
+            for entry in self.elsewhere:
+                if abs(entry[0] - world) <= 60 and abs(entry[1] - floor_y) <= 3:
+                    self.count_miss(entry)
+        if result in ("picked", "gone", "lost"):
+            self.forget(world, floor_y)
+        return result
+
+    def at_spot(self):
+        """站在道具位置、道具已不在：有撿取訊息才算撿到。回傳 None 表示再等一下。"""
+        log.info("[撿物] 走到位置後道具已不在，沒有看到撿取訊息")
+        self.no_message += 1
+        if self.no_message >= 8 and not self.pick_count:
+            log.warning(
+                "[計分] 一直沒看到「獲取物品。(%s)」，請確認撿物設定的書本名稱；"
+                "先改用畫面判斷", self.options["ITEM_NAME"],
+            )
+            self.reader = None
+        return "gone"
+
+    def chase_item(self, world, floor_y, sure):
+        """走到道具位置並持續按拾取鍵。
+
+        辨識偶爾會閃掉，所以看不到時仍照記住的位置走過去，到了才判斷有沒有撿到。
+        """
+        start_x = self.pos[0]
+        distance = abs(world - start_x * self.MAP_SCALE)
+        started = time.monotonic()
+        deadline = (
+            started + self.options["CHASE_TIMEOUT"] + distance / self.WALK_SPEED_PX
+        )
+        seen = gone = stuck = 0
+        picks, arrived = self.pick_count, None
+        last_x, last_change = self.pos[0], started
+
+        try:
+            while time.monotonic() < deadline:
+                frame = self.observe()
+                now = time.monotonic()
+
+                if self.pos is None:
+                    self.keys.walk(0)
+                    continue
+
+                if self.pos[1] - floor_y > self.FALL_PX:
+                    self.keys.walk(0)
+                    goal = world / self.MAP_SCALE
+                    edge = self.pos[0]
+
+                    if min(start_x, goal) + 1.5 < edge < max(start_x, goal) - 1.5:
+                        self.ropes.add_gap(self.minimap.map_key(), edge, floor_y)
+                        log.info("[撿物] X=%.1f 是平台邊緣，道具在另一個平台", edge)
+                    else:
+                        self.ignore(world, floor_y)
+                        log.info("[撿物] 掉下平台，依新樓層重新掃蕩")
+                    return "fell", world
+
+                foot, items = self.detector.see(frame)
+                near = [
+                    i for i in self.same_floor(items, foot)
+                    if abs(self.world_x(i, foot) - world) <= 60
+                ] if foot else []
+
+                if near:
+                    seen += 1
+                    item = min(
+                        near, key=lambda i: abs(self.world_x(i, foot) - world)
+                    )
+                    world = self.world_x(item, foot)
+                    dx = item[0] - foot[0]
+                else:
+                    dx = world - self.pos[0] * self.MAP_SCALE
+
+                    # 近的可能只是被角色擋住，仍走過去；遠的才當誤判
+                    if not sure and not seen and distance > 300 and now - started > 1.0:
+                        log.info("[撿物] 只閃現一次，視為誤判")
+                        return "lost", world
+
+                if self.pick_count > picks and not near and abs(dx) <= 120:
+                    return "picked", world
+
+                if abs(dx) <= self.options["PICKUP_RANGE_PX"]:
+                    self.keys.walk(0)
+                    last_change = now
+                    gone = 0 if near else gone + 1
+                    arrived = None if near else arrived or now
+
+                    if gone >= 5 and self.reader is not None:
+                        if now - arrived > 0.8:        # 訊息會晚一點出現
+                            return self.at_spot(), world
+                    elif gone >= 5:
+                        if seen:
+                            self.count_pick()
+                        log.info("[撿物] 走到位置後道具已不在，視為撿到")
+                        return "picked", world
+                else:
+                    self.keys.walk(1 if dx > 0 else -1)
+
+                    if abs(self.pos[0] - last_x) >= 0.8:
+                        last_x, last_change, stuck = self.pos[0], now, 0
+                    elif now - last_change > self.STUCK_TIME:
+                        stuck += 1         # 方向鍵沒生效就重按，仍不動再跳
+                        last_change = now
+                        self.keys.walk(0)
+                        time.sleep(0.03)
+                        self.keys.walk(1 if dx > 0 else -1)
+                        if stuck % 2 == 0:
+                            self.keys.tap(self.jump)
+
+                self.keys.tap(self.pickup, 0.03)
+        finally:
+            self.keys.walk(0)
+
+        self.ignore(world, floor_y)
+        log.info("[撿物] 追逐逾時，暫時忽略這個道具")
+        return "timeout", world
+
+    def choose_moves(self, x, y, ropes):
+        """決定換層順序：太久沒去的先巡，其次是看得到道具的平台，最後隨機。"""
+        now = time.monotonic()
+        key = self.minimap.map_key()
+        moves = [("drop", None)]
+
+        if ropes:
+            oldest = self.ropes.pick(ropes, x)
+            idle = min(self.ropes.idle_for(oldest), now - self.started)
+
+            if idle > self.PATROL_SECONDS:
+                log.info("[換層] X=%.1f 的繩子很久沒爬，先去巡一次", oldest["x"])
+                return [("climb", oldest), ("drop", None)]
+
+            moves.append(("climb", oldest))
+        random.shuffle(moves)
+
+        found = [
+            e for e in self.elsewhere
+            if now - e[2] < self.MEMORY_SECONDS and not self.is_ignored(e[0], e[1])
+            and (len(e) < 5 or e[4] >= self.KNOWN_HITS)
+        ]
+        found.sort(key=lambda e: abs(e[0] - x * self.MAP_SCALE))
+
+        for world, item_y, *_ in found:
+            if item_y > y + self.FLOOR_TOLERANCE:
+                if self.on_ground():       # 最底層下面不會有道具，是誤判
+                    continue
+                log.info("[換層] 下面看得到道具，往下跳")
+                return [("drop", None)] + [m for m in moves if m[0] != "drop"]
+
+            # 爬上去會站到道具那個平台的繩子
+            goal = world / self.MAP_SCALE
+            fit = [
+                r for r in ropes
+                if r.get("top") and abs(r["top"][1] - item_y) <= 3
+                and not self.ropes.blocked(key, r["top"][1], r["top"][0], goal)
+            ]
+            if fit:
+                rope = min(fit, key=lambda r: abs(r["top"][0] - goal))
+                log.info(
+                    "[換層] X=%.0f 的平台看得到道具，爬 X=%.1f 的繩子",
+                    goal, rope["x"],
+                )
+                return [("climb", rope), ("drop", None)]
+
+            # 沒有繩子直達的平台：先爬到正上方的平台再往下跳
+            above = [
+                r for r in ropes
+                if r.get("top") and r["top"][1] < item_y - 3
+                and abs(r["top"][0] - goal) <= self.ABOVE_RANGE
+            ]
+            if above:
+                rope = min(above, key=lambda r: abs(r["top"][0] - goal))
+                log.info(
+                    "[換層] X=%.0f 的平台沒有繩子，先爬 X=%.1f 再往下跳",
+                    goal, rope["x"],
+                )
+                return [("climb", rope), ("drop", None)]
+
+        return moves
+
+    LINK_SHIFTS = (0, -1, 1, -2, 2)        # 跳不上去時換起跳位置的順序（小地圖像素）
+
+    def floor_id(self, floor):
+        return floor["map"], floor["y"], floor["x1"]
+
+    def next_edge(self, x, y):
+        """依學過的路線決定下一步；沒有學過或沒有路可走時回傳 None。"""
+        now = time.monotonic()
+        key = self.minimap.map_key()
+        here = self.ropes.platform(key, y, x)
+        if here is None:
+            return None
+
+        avoid = {k for k, (_, until) in self.edge_fails.items() if until > now}
+        plans = self.ropes.plan(key, here, x, bool(self.teleport), avoid)
+        if not plans:
+            return None
+
+        ranked = self.rank_plans(plans)
+        _, books, idle, (_, floor, edge, _) = ranked[0]
+        self.trip = books > 0
+
+        if books:
+            why = f"看得到 {books} 本書"
+        else:
+            why = "太久沒去" if idle > self.PATROL_SECONDS else "巡路"
+        log.info(
+            "[路線] %s，前往 X=%.0f～%.0f、高度 %.0f 的平台",
+            why, floor["x1"], floor["x2"], floor["y"],
+        )
+        return edge
+
+    def reachable(self):
+        """目前位置到得了的平台；沒學過平台時為空。"""
+        if self.pos is None:
+            return {}
+        key, (x, y), now = self.minimap.map_key(), self.pos, time.monotonic()
+        here = self.ropes.platform(key, y, x)
+        if here is None:
+            return {}
+        avoid = {k for k, (_, until) in self.edge_fails.items() if until > now}
+        return self.ropes.plan(key, here, x, bool(self.teleport), avoid)
+
+    def rank_plans(self, plans=None):
+        """依划算程度排序平台：[(分數, 書本數, 多久沒去, 路線)]。
+
+        書本放越久越優先（快消失了），沒看到書本時去平常書本多、又久沒去的平台。
+        """
+        plans = self.reachable() if plans is None else plans
+        now, books = time.monotonic(), self.known_books()
+        ranked = []
+
+        for ident, plan in plans.items():
+            seconds, floor, _, land_x = plan
+            found = books.get(ident, [])
+            idle = now - max(
+                self.visited.get(self.floor_id(floor), float("-inf")), self.started
+            )
+            value = (
+                sum(map(self.worth, found)) + min(idle / self.PATROL_SECONDS, 2) / 2
+                + self.score.rate(self.map_name(), floor) * min(idle, 120) / 60
+            )
+            seconds += self.walk_seconds(found, land_x) + self.SWITCH_SECONDS
+            ranked.append((value / seconds, len(found), idle, plan))
+
+        # 有書本的平台一律先去；真的很久沒去的平台也要輪到，才知道上面有沒有書
+        return sorted(ranked, reverse=True, key=lambda p: (
+            p[2] > 2 * self.PATROL_SECONDS, p[1] > 0, p[0]
+        ))
+
+    SWITCH_SECONDS = 4                     # 換平台前後站穩、確認撿完的時間
+
+    def known_books(self):
+        """各平台上確定看過、還沒撿的書本：{平台 id: [道具]}。"""
+        key, now = self.minimap.map_key(), time.monotonic()
+        books = {}
+
+        for e in self.elsewhere:
+            hits = e[4] if len(e) > 4 else self.KNOWN_HITS
+            if (
+                hits < self.KNOWN_HITS or now - e[2] >= self.MEMORY_SECONDS
+                or self.is_ignored(e[0], e[1])
+            ):
+                continue
+            floor = self.ropes.platform(key, e[1], e[0] / self.MAP_SCALE)
+            if floor is not None:
+                books.setdefault(id(floor), []).append(e)
+        return books
+
+    def walk_seconds(self, books, x):
+        """從 x 出發把這些書本撿完要走幾秒。"""
+        if not books:
+            return 0
+        places = [e[0] / self.MAP_SCALE for e in books]
+        low, high = min(places), max(places)
+        return (min(abs(x - low), abs(x - high)) + high - low) / 9
+
+    @staticmethod
+    def worth(entry):
+        first = entry[3] if len(entry) > 3 else entry[2]
+        return 1 + min((time.monotonic() - first) / 60, 2)
+
+    def book_plan(self):
+        """最值得去、而且上面有書本的平台；沒有就回傳 None。"""
+        if not self.elsewhere:
+            return None
+        return next((p for p in self.rank_plans() if p[1]), None)
+
+    def better_elsewhere(self, world):
+        """這個道具很遠，而別的平台有更划算的書本。"""
+        x, y = self.pos
+        if abs(world - x * self.MAP_SCALE) <= self.NEAR_PX:
+            return False
+        best = self.book_plan()
+        if best is None:
+            return False
+
+        here = self.known_books().get(id(self.floor_at(y, x)), [])
+        value = sum(map(self.worth, here)) or 1
+        walk = self.walk_seconds(here, x) or abs(world / self.MAP_SCALE - x) / 9
+        return value / (walk + 1) < best[0]
+
+    def arrived(self, floor, point):
+        x, y = self.pos
+        return abs(y - floor["y"]) <= self.FLOOR_TOLERANCE and (
+            floor["x1"] - 2 <= x <= floor["x2"] + 2 or abs(x - point) <= 8
+        )
+
+    def follow(self, edge):
+        """走一步路線；有換到別的平台就回傳 True。沒走到預定平台的路線會先避開一陣子。"""
+        kind, item, source, leave_x, target, land_x, _ = edge
+        ident = self.ropes.edge_ident(edge)
+
+        if kind == "climb":
+            self.climb(item)
+        elif kind == "drop":
+            if self.walk_to(leave_x, 1.5):
+                self.drop_down()
+        else:
+            self.use_link(item, source, target)
+
+        self.settle()
+
+        if self.arrived(target, land_x):
+            self.edge_fails.pop(ident, None)
+            self.visited[self.floor_id(target)] = time.monotonic()
+            return True
+
+        if kind == "drop":                 # 被中間的平台接住，從這裡繼續往下就好
+            x, y = self.pos
+            middle = self.floor_at(y, x)
+            if middle is not None and source["y"] + 2 < middle["y"] < target["y"] - 2:
+                log.info("[路線] 先落在高度 %.0f 的平台，從這裡繼續", middle["y"])
+                return True
+
+        count = self.edge_fails.get(ident, (0, 0))[0] + 1
+        seconds = 30 * 3 ** min(count - 1, 3)
+        self.edge_fails[ident] = count, time.monotonic() + seconds
+        log.info("[路線] 沒有到達預定平台，這條路線先避開 %d 秒", seconds)
+        self.fail_shot("route failed", (land_x, target["y"]))
+        return not self.arrived(source, leave_x)
+
+    def use_link(self, link, source, target):
+        """到起跳點跳躍或瞬移；沒成功就換位置重試，已經離開原平台則停止。"""
+        self.set_state("瞬移換層" if link["kind"] == "teleport" else "跳躍換層")
+        side = link["dir"] if link["kind"] != "teleport" else 0
+
+        for shift in self.LINK_SHIFTS:
+            low, high = source["x1"] + 0.5, max(source["x1"], source["x2"]) - 0.5
+            x = min(max(link["x"] + shift, low), max(low, high))
+            begin = min(max(x - side * 3, low), max(low, high))
+
+            if not self.walk_to(begin, 1):
+                return
+
+            was_busy, self.busy = self.busy, True   # 在空中不處理請求
+            try:
+                self.perform_link(link, x, side)
+                self.settle()
+            finally:
+                self.keys.walk(0)
+                self.busy = was_busy
+
+            if self.arrived(target, link["to"][0]) or not self.arrived(source, x):
+                return
+
+    def perform_link(self, link, x, side):
+        if side:                           # 先助跑，到起跳點再跳
+            deadline = time.monotonic() + 0.8
+            self.keys.walk(side)
+            while (x - self.here()[0]) * side > 0.5 and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+        if link["kind"] != "teleport":
+            began = time.monotonic()
+            self.keys.tap(self.jump)
+
+        if "teleport" in link["kind"]:
+            if link["kind"] == "jump_teleport":
+                time.sleep(max(0, began + link["delay"] - time.monotonic()))
+                if link["aim"] != {1: "right", -1: "left"}.get(side):
+                    self.keys.walk(0)
+
+            with self.keys.hold(link["aim"]):
+                time.sleep(0.05)
+                self.keys.tap(self.teleport, 0.08)
+            return
+
+        # 按住方向直到落點上方就放開，免得落地後又走出小平台
+        while time.monotonic() - began < 0.9:
+            now_x, _ = self.here()
+            if side and (now_x - link["to"][0]) * side >= -0.5:
+                self.keys.walk(0)
+                side = 0
+            time.sleep(0.01)
+
+    def change_floor(self):
+        x, y = self.settle()
+        key = self.minimap.map_key()
+        known = [
+            r for r in self.ropes.on_floor(key, y, self.FLOOR_TOLERANCE)
+            if not self.ropes.blocked(key, y, x, r["x"])
+        ]
+        ropes = [
+            r for r in known
+            if self.ropes.idle_for(r) > self.options["ROPE_COOLDOWN"]
+        ]
+
+        # 只記了繩底、還不知道通到哪裡的繩子先爬一次，其餘依學過的路線走
+        unknown = [r for r in ropes if not r.get("top")]
+        if unknown:
+            return self.climb(self.ropes.pick(unknown, x))
+
+        edge = self.next_edge(x, y)
+        if edge is not None:
+            return self.follow(edge)
+
+        lowest = self.ropes.lowest(key)
+        bottom = lowest is not None and y >= lowest - self.FLOOR_TOLERANCE
+
+        for move, rope in self.choose_moves(x, y, ropes):
+            if move == "drop" and bottom:
+                continue                   # 已知是最底層，不浪費時間下跳
+            if self.drop_down() if move == "drop" else self.climb(rope):
+                return True
+
+        if bottom and not known:
+            self.wait(0.3)                 # 只有這一層到得了，繼續原地撿
+            return False
+
+        if known and not ropes:
+            log.info("[換層] 這層的繩子剛爬過，先留在原地繼續掃蕩")
+        else:
+            log.warning("[換層] 無法上下移動；最底層請先按 F1 記錄繩子")
+            self.fail_shot("cannot change floor")
+
+        self.wait(1)
+        return False
+
+    # ----- 會合補 Buff -----
+    def rendezvous(self):
+        self.set_state("會合補狀態")
+        self.busy = True
+
+        try:
+            while self.requests:
+                name = next(iter(self.requests))
+                item = self.requests[name]
+                ok = self.support(name, item["req"])
+                self.requests.pop(name, None)
+
+                if ok is not None:
+                    self.finished.add(item["req"])
+
+                if ok:
+                    log.info("[連動] 主攻手確認已吃到 %s", name)
+                elif ok is False:
+                    log.warning("[連動] %s 補放失敗", name)
+                    self.node.send("BUFF_GIVEUP", skill=name, req=item["req"])
+        finally:
+            self.busy = False
+
+    def support(self, name, req):
+        """成功回傳 True，失敗回傳 False，主攻手已取消請求回傳 None。"""
+        for tolerance in (4, 2, 1)[:self.CAST_TRIES]:
+            if not self.go_to_attacker(lambda: self.requests.get(name), tolerance):
+                if name not in self.requests:
+                    return None
+
+                item = self.requests[name]
+                self.fail_shot("cannot reach attacker", (item["x"], item["y"]))
+                return False
+
+            self.wait(0.2)
+            log.info("[連動] 施放 %s", name)
+            self.keys.tap(self.buffs[name]["key"], 0.12)
+            self.wait(self.CONFIRM_DELAY)
+            deadline = time.monotonic() + self.CONFIRM_TIME
+
+            while time.monotonic() < deadline:
+                self.node.send("BUFF_CHECK", skill=name, req=req)
+                self.wait(0.25)
+                if req in self.confirmed:
+                    return True
+
+        item = self.requests.get(name)
+        self.fail_shot("buff not confirmed", item and (item["x"], item["y"]))
+        return False
+
+    def edge_to(self, x, y, goal_x, goal_y):
+        """依學過的路線往指定位置的下一步；同平台、沒學過或到不了時回傳 None。"""
+        key, now = self.minimap.map_key(), time.monotonic()
+        here = self.ropes.platform(key, y, x)
+        goal = self.ropes.platform(key, goal_y, goal_x)
+
+        if here is None or goal is None or here is goal:
+            return None
+
+        avoid = {k for k, (_, until) in self.edge_fails.items() if until > now}
+        plans = self.ropes.plan(key, here, x, bool(self.teleport), avoid)
+        return plans[id(goal)][2] if id(goal) in plans else None
+
+    HELP_TIMEOUT = 90                      # 找主攻手補一個技能最多花幾秒
+    HELP_CONFIRM = 2.5                     # 主攻手施放後，等圖示出現的秒數
+
+    def get_help(self):
+        """走到主攻手旁邊，請他補自己缺的技能。"""
+        help_, name = self.help, self.help.want
+        if name is None:
+            return
+
+        self.set_state("找主攻手補技能")
+        self.busy = True
+        deadline = time.monotonic() + self.HELP_TIMEOUT
+        attempt = 1
+
+        try:
+            while time.monotonic() < deadline and attempt <= self.CAST_TRIES:
+                target = help_.where()
+                if target is None:
+                    if help_.want is not None:
+                        log.info("[連動] 主攻手暫時沒空，先回去撿物")
+                    return
+
+                self.observe()
+                if self.pos is None or (
+                    abs(self.pos[0] - target["x"]) > 5
+                    or abs(self.pos[1] - target["y"]) > self.FLOOR_TOLERANCE
+                ):
+                    help_.ready = 0
+                    if not self.go_to_attacker(help_.where, 4):
+                        if help_.where() is None:
+                            continue
+                        break
+                    continue
+
+                help_.ready = attempt
+                self.wait(0.1)
+                if help_.cast < attempt:
+                    continue
+
+                if not help_.uses_icon(name):
+                    help_.expires[name] = (
+                        time.monotonic() + help_.skills[name]["duration"]
+                    )
+                until = time.monotonic() + self.HELP_CONFIRM
+                while time.monotonic() < until:
+                    help_.scan(self.observe(), force=True)
+                    if not help_.missing[name]:
+                        log.info("[連動] 主攻手已補上 %s", name)
+                        help_.clear()
+                        return
+                    self.wait(0.1)
+                attempt += 1
+
+            log.warning(
+                "[連動] 主攻手沒有補到 %s，%.0f 秒後再請求", name, help_.retry_wait
+            )
+            if help_.want is not None:
+                help_.give_up()
+        finally:
+            help_.ready = 0
+            self.busy = False
+
+    def go_to_attacker(self, find_target, tolerance):
+        """導航到主攻手的樓層與 X 座標；目標座標隨每次重送更新。"""
+        deadline = time.monotonic() + self.options["RENDEZVOUS_TIMEOUT"]
+        tried = {}
+
+        while time.monotonic() < deadline:
+            x, y = self.settle()
+            target = find_target()
+
+            if target is None:
+                return False
+
+            dy = target["y"] - y
+            edge = self.edge_to(x, y, target["x"], target["y"])
+
+            if edge is not None:
+                self.follow(edge)
+                continue
+
+            if abs(dy) <= self.FLOOR_TOLERANCE:
+                if abs(target["x"] - x) <= tolerance:
+                    return True
+                if not self.walk_to(target["x"], tolerance):
+                    self.wait(0.2)
+                continue
+
+            if dy > 0:
+                if not self.drop_down():
+                    log.warning("[會合] 這裡無法往下跳")
+                    return False
+                continue
+
+            ropes = self.ropes.on_floor(
+                self.minimap.map_key(), y, self.FLOOR_TOLERANCE
+            )
+
+            if ropes:
+                # 先試還沒爬過的，再取離主攻手最近的
+                rope = min(ropes, key=lambda r: (
+                    tried.get(self.ropes.ident(r), 0), abs(r["x"] - target["x"])
+                ))
+                key = self.ropes.ident(rope)
+                tried[key] = tried.get(key, 0) + 1
+                self.climb(rope)
+            elif not self.drop_down():
+                log.warning("[會合] 主攻手在上方，但這層沒有記錄繩子")
+                return False
+
+        log.warning("[會合] 逾時仍未抵達")
+        return False
+
+    # ----- 主迴圈 -----
+    def hold_for_human(self, frame, score):
+        self.keys.release_all()
+        self.set_state("驗證彈窗")
+        self.paused_by_popup = True
+        if score is None:
+            log.warning("輔助技能圖示同時不見，疑似出現測謊視窗，程式已暫停")
+        else:
+            log.warning("偵測到驗證彈窗（相似度 %.2f），程式已暫停", score)
+
+        try:
+            log.warning("截圖：%s", self.vision.save_evidence(frame))
+        except Exception as exc:
+            log.error("截圖儲存失敗：%s", exc)
+
+        log.warning(
+            "請到遊戲視窗人工處理，完成後按 %s 恢復",
+            self.cfg["HOTKEY_PAUSE"].upper(),
+        )
+
+        for _ in range(self.cfg["ALARM_BEEPS"]):
+            if self.stop_event.is_set() or not self.pause_event.is_set():
+                break
+            if qa.winsound:
+                qa.winsound.Beep(1000, 300)
+            time.sleep(0.2)
+
+    def step_climb_test(self):
+        """輪流爬上這層的每條繩子再跳下來，重複執行。"""
+        x, y = self.settle()
+        ropes = self.ropes.on_floor(
+            self.minimap.map_key(), y, self.FLOOR_TOLERANCE
+        )
+
+        if not ropes:
+            log.info("[測試] 這層沒有記錄繩子，往下跳找繩子")
+            if not self.drop_down():
+                log.warning("[測試] 已在最底層，請到繩底按 F1 記錄")
+                self.wait(3)
+            return
+
+        if self.climb(self.ropes.pick(ropes, x)):
+            self.wait(1)
+            if self.drop_down():
+                log.info("[測試] 下跳成功")
+            else:
+                log.warning("[測試] 下跳失敗")
+                self.fail_shot("drop failed")
+
+        self.wait(1)
+
+    def step(self):
+        if self.test_climb:
+            self.step_climb_test()
+        elif not self.detector.can_loot:
+            self.set_state("待命補 Buff")
+            self.wait(0.3)
+        elif self.sweep() == "clean":
+            self.scanning = True
+            self.spotted = 0
+
+            try:
+                self.patrol_ground()
+                self.change_floor()
+            except ItemSpotted:
+                pass                       # 下一輪 sweep 會去撿
+            finally:
+                self.scanning = self.trip = False
+
+    def loop(self):
+        while not self.stop_event.is_set():
+            if self.learn_event.is_set():
+                self.toggle_learning()
+
+            if self.learner is not None and not self.pause_event.is_set():
+                self.finish_learning()     # 學到一半按了啟動，先存檔再開始
+
+            if self.pending_popup is not None:
+                popup, self.pending_popup = self.pending_popup, None
+                self.hold_for_human(*popup)
+
+            if self.pause_event.is_set():
+                if self.record_event.is_set():
+                    self.record_rope()
+                self.poll_link()
+
+                if self.learner is not None:
+                    self.learn_tick()
+                    time.sleep(0.02)
+                else:
+                    time.sleep(0.05)
+                continue
+
+            if not self.vision.game_ready():
+                self.set_state("等待遊戲視窗切到最前面")
+                self.poll_link()
+                time.sleep(0.1)
+                continue
+
+            try:
+                self.step()
+            except BuffRequested as exc:
+                self.keys.release_all()
+                try:
+                    if isinstance(exc, OwnBuffDue):
+                        self.cast_own_buff()
+                    elif isinstance(exc, HelpReady):
+                        self.get_help()
+                    else:
+                        self.rendezvous()
+                except Interrupted:
+                    self.keys.release_all()
+                    time.sleep(0.05)
+                except LostPosition:
+                    self.on_lost()
+            except Interrupted:
+                self.keys.release_all()
+                time.sleep(0.05)
+            except LostPosition:
+                self.on_lost()
+
+    def on_lost(self):
+        self.keys.release_all()
+        log.warning("[定位] 讀不到小地圖黃點，請確認小地圖已展開且沒有被遮住")
+        self.fail_shot("minimap dot not found")
+        time.sleep(1)
+
+    def run(self):
+        keyboard.add_hotkey(self.cfg["HOTKEY_PAUSE"], self.toggle_pause)
+        keyboard.add_hotkey(self.cfg["HOTKEY_EXIT"], self.request_stop)
+        record_key = self.options["ROPE_RECORD_KEY"]
+        keyboard.add_hotkey(record_key, self.record_event.set)
+        learn_key = self.options["LEARN_KEY"]
+        keyboard.add_hotkey(learn_key, self.request_learning)
+        log.info(
+            "輔助模式就緒｜%s 啟動／暫停｜%s 結束｜%s 記錄繩底｜%s 學習路線",
+            self.cfg["HOTKEY_PAUSE"].upper(), self.cfg["HOTKEY_EXIT"].upper(),
+            record_key.upper(), learn_key.upper(),
+        )
+
+        try:
+            self.loop()
+        except KeyboardInterrupt:
+            log.info("收到 Ctrl+C")
+        except qa.pydirectinput.FailSafeException:
+            log.warning("觸發安全停止")
+        finally:
+            keyboard.unhook_all_hotkeys()
+            qa.pydirectinput.FAILSAFE = False
+            self.keys.release_all()
+            if self.learner is not None:
+                self.finish_learning()
+            self.vision.sct.close()
+            log.info("程式已安全結束")
+
+
+# ---------- 熱重載 ----------
+class ReloadWatcher(threading.Thread):
+    """程式檔被更新時要求 runner 安全結束；主控行程會載入新版。"""
+
+    def __init__(self, runner, files):
+        super().__init__(daemon=True)
+        self.runner = runner
+        self.files = files
+        self.triggered = False
+        self.base = self.stamps()
+
+    def stamps(self):
+        try:
+            return [os.path.getmtime(f) for f in self.files]
+        except OSError:                    # 檔案正在被取代
+            return None
+
+    def ready(self):
+        """檔案已停止變動且語法正確，避免載入複製到一半的檔案。"""
+        before = self.stamps()
+        time.sleep(1)
+
+        if before is None or before != self.stamps():
+            return False
+
+        for path in self.files:
+            try:
+                compile(Path(path).read_bytes(), str(path), "exec")
+            except (OSError, SyntaxError, ValueError) as exc:
+                log.error("[熱重載] 新版無法載入，繼續執行舊版：%s", exc)
+                self.base = before         # 等下一次存檔再檢查
+                return False
+
+        return True
+
+    def run(self):
+        while not self.runner.stop_event.is_set():
+            time.sleep(1)
+            now = self.stamps()
+
+            if now is None or now == self.base or not self.ready():
+                continue
+
+            log.info("[熱重載] 偵測到新版程式，釋放按鍵並重新啟動")
+            self.triggered = True
+            self.save_state()
+            self.runner.stop_event.set()
+
+    def save_state(self):
+        state = {
+            "time": time.time(),
+            "running": not self.runner.pause_event.is_set(),
+            "home_x": getattr(self.runner, "home_x", None),
+        }
+        RELOAD_FILE.write_text(json.dumps(state), encoding="utf-8")
+
+
+def take_reload_state():
+    """讀取並清除熱重載前的狀態；超過 60 秒視為無效。"""
+    try:
+        state = json.loads(RELOAD_FILE.read_text(encoding="utf-8"))
+        RELOAD_FILE.unlink()
+    except (OSError, ValueError):
+        return {}
+
+    return state if time.time() - state["time"] < 60 else {}
+
+
+# ---------- 進入點 ----------
+MUTEX_PREFIX = "qa_dual_"
+
+
+@contextmanager
+def only_one(mode):
+    """同一台電腦上，同一種模式只能開一個，否則兩邊會同時送出按鍵。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.CreateMutexW(None, False, MUTEX_PREFIX + mode)
+    taken = ctypes.get_last_error() == 183     # ERROR_ALREADY_EXISTS
+
+    try:
+        if taken:
+            label = {"ATTACKER": "主攻打怪", "LOOTER": "輔助撿物"}[mode]
+            raise ValueError(f"這台電腦已經有一個「{label}」在執行，請先把它關掉")
+        yield
+    finally:
+        if handle:
+            kernel32.CloseHandle(handle)
+
+
+def run_with_reload(runner):
+    """執行 runner，回傳是否因熱重載而結束。"""
+    if getattr(sys, "frozen", False):      # 打包成 exe 後沒有原始碼可監看
+        runner.run()
+        return False
+
+    watcher = ReloadWatcher(runner, [__file__, qa.__file__])
+    watcher.start()
+    runner.run()
+    return watcher.triggered
+
+
+def run_attacker_mode(settings, state, args):
+    """主攻模式：原本的打怪主迴圈，不會建立任何撿物或跑圖物件。"""
+    node = open_link(settings, "ATTACKER")
+
+    try:
+        runner = AttackerRunner(attacker_config(settings), settings, node)
+        log.info(
+            "本實例熱鍵：%s 啟動／暫停｜%s 結束",
+            settings["HOTKEY_PAUSE"].upper(), settings["HOTKEY_EXIT"].upper(),
+        )
+
+        if state.get("running"):
+            runner.home_x = state.get("home_x")
+            runner.pause_event.clear()
+
+        return run_with_reload(runner)
+    finally:
+        if node:
+            node.close()
+
+
+def run_looter_mode(settings, state, args):
+    """輔助模式：不建立 QARunner，按鍵白名單也不含任何攻擊技能。"""
+    node = open_link(settings, "LOOTER")
+
+    try:
+        cfg = copy.deepcopy(qa.CONFIG)
+        cfg["HOTKEY_PAUSE"] = settings["HOTKEY_PAUSE"]
+        cfg["HOTKEY_EXIT"] = settings["HOTKEY_EXIT"]
+        runner = LooterRunner(cfg, settings, node)
+        runner.test_climb = args.test_climb
+
+        if state.get("running"):
+            runner.pause_event.clear()
+
+        return run_with_reload(runner)
+    finally:
+        if node:
+            node.close()
+
+
+MODES = {"ATTACKER": run_attacker_mode, "LOOTER": run_looter_mode}
+
+
+def worker(args):
+    use_config(args.config)
+    setup_logging()
+
+    try:
+        settings = load_settings()
+        mode = settings["MODE"]
+        log.info("執行模式：%s（%s）", mode, SETTINGS_FILE.name)
+
+        if args.test_climb and mode != "LOOTER":
+            raise ValueError("--test-climb 只能用在 MODE 為 LOOTER 的設定檔")
+
+        with only_one(mode):
+            reload_wanted = MODES[mode](settings, take_reload_state(), args)
+    except Exception as exc:
+        log.exception("程式執行失敗：%s", exc)
+        return 1
+
+    return RELOAD_EXIT_CODE if reload_wanted else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="雙模式主程式")
+    parser.add_argument(
+        "--config", default="settings.json", help="設定檔（預設 settings.json）"
+    )
+    parser.add_argument(
+        "--test-climb", action="store_true", help="LOOTER 只重複測試爬繩與下跳"
+    )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if getattr(sys, "frozen", False) or args.worker:
+        code = worker(args)
+        logging.shutdown()
+        os._exit(code)
+
+    # 主控行程只負責在熱重載時重新啟動子行程
+    while True:
+        child = subprocess.Popen([sys.executable, __file__, "--worker", *sys.argv[1:]])
+
+        while True:
+            try:
+                code = child.wait()
+                break
+            except KeyboardInterrupt:      # Ctrl+C 由子行程自行安全結束
+                continue
+
+        if code != RELOAD_EXIT_CODE:
+            return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

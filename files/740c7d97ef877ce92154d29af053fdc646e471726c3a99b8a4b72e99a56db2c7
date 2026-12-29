@@ -1,0 +1,634 @@
+# -*- coding: utf-8 -*-
+"""NN小助手客戶版：選模式與地圖、開始／暫停、更新，以及技能按鍵和雙機連線。
+
+地圖與攻擊模式都來自發布的 nn_content.json，客戶不能也不需要修改。
+"""
+
+import copy
+import queue
+import socket
+import threading
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QButtonGroup, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QScrollArea, QVBoxLayout, QWidget,
+)
+
+import nn_core as core
+import nn_profile as profiles
+import nn_update as updates
+import nn_widgets as ui
+from nn_widgets import AMBER, BLUE, GREEN, MUTED, RED, Combo, button, label
+
+APP = "NN小助手"
+ACTIVE = (core.RUNNING, core.WAITING, core.ELITE)
+MODE_NAMES = {profiles.ATTACK: "打怪", profiles.LOOT: "撿物"}
+KEYS = (
+    ("字母", "abcdefghijklmnopqrstuvwxyz"),
+    ("數字", "1234567890"),
+    ("功能鍵", ("ctrl", "alt", "shift", "space", "insert", "delete", "home", "end",
+              "pageup", "pagedown")),
+    ("F 鍵", tuple(f"f{i}" for i in range(1, 13))),
+    ("符號", "`-=[];',./"),
+)
+KEY_NAMES = {
+    "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "space": "空白鍵",
+    "insert": "Insert", "delete": "Delete", "home": "Home", "end": "End",
+    "pageup": "Page Up", "pagedown": "Page Down",
+}
+
+
+def key_name(key):
+    return KEY_NAMES.get(key, key.upper())
+
+
+def local_ip():
+    """這台電腦的區網 IP；只查詢路由，不會送出資料。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))
+            return sock.getsockname()[0]
+    except OSError:
+        return "無法取得"
+
+
+# ---------- 設定 ----------
+class SetupDialog(QDialog):
+    """技能按鍵與雙機連線；內容依打怪或撿物模式而不同。"""
+
+    def __init__(self, parent, content, user):
+        super().__init__(parent)
+        self.content, self.user = content, copy.deepcopy(user)
+        self.keys = self.user["keys"][self.user["mode"]]
+        self.menus = {}
+        loot = self.user["mode"] == profiles.LOOT
+        if loot:
+            for slot, key in profiles.LOOT_KEYS.items():
+                self.keys.setdefault(slot, key)
+        self.setWindowTitle(f"{APP}　設定")
+        box = QVBoxLayout(self)
+        box.setContentsMargins(22, 20, 22, 18)
+        box.setSpacing(10)
+        if loot:
+            self.user["loot_job"] = profiles.loot_job(content, self.user)
+            self.job_menu = self.choices(
+                ((name, name) for name in content["team"]["jobs"]), self.user["loot_job"]
+            )
+        else:
+            self.job_menu = self.choices(
+                (("請選擇職業", ""), *((name, name) for name in content["jobs"])),
+                self.user["job"] if self.user["job"] in content["jobs"] else "",
+            )
+        box.addWidget(label(f"{MODE_NAMES[self.user['mode']]}職業與技能", "big"))
+        box.addLayout(self.row("職業", self.job_menu))
+        self.job_menu.currentIndexChanged.connect(self.job_changed)
+        self.guide = label("", "small", wrap=True)
+        box.addWidget(self.guide)
+
+        body = QWidget()
+        body.setObjectName("body")
+        self.grid = QGridLayout(body)
+        self.grid.setContentsMargins(0, 4, 8, 4)
+        self.grid.setHorizontalSpacing(12)
+        self.grid.setVerticalSpacing(10)
+        self.grid.setColumnStretch(1, 1)
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.area.setWidget(body)
+        box.addWidget(self.area, 1)
+
+        self.character = QLineEdit(self.user["character"])
+        self.character.setPlaceholderText("建議填寫")
+        self.character.setFixedWidth(170)
+        self.character.textChanged.connect(self.check)
+        if loot:
+            box.addLayout(self.row("角色名稱", self.character))
+            box.addWidget(label("旁邊有其他玩家時，用名稱才不會認錯人。", "small"))
+
+        link = self.user["link"]
+        box.addSpacing(6)
+        box.addWidget(label("雙機連線", "big"))
+        box.addWidget(label(
+            "兩台電腦一台打怪、一台撿物時開啟，可以互相補技能。兩台要選相同的配對碼。",
+            "small", wrap=True,
+        ))
+        self.link_menu = self.choices((("關閉", False), ("開啟", True)), link["on"])
+        self.code_menu = self.choices(
+            ((f"{n} 號", n) for n in range(1, profiles.PAIR_CODES + 1)), link["code"]
+        )
+        self.ip = QLineEdit(link["ip"])
+        self.ip.setPlaceholderText("自動尋找")
+        self.ip.setFixedWidth(170)
+        self.ip.textChanged.connect(self.check)
+        box.addLayout(self.row("連線", self.link_menu))
+        self.link_box = QWidget()
+        lines = QVBoxLayout(self.link_box)
+        lines.setContentsMargins(0, 0, 0, 0)
+        lines.setSpacing(10)
+        lines.addLayout(self.row("配對碼", self.code_menu))
+        lines.addLayout(self.row("另一台的 IP（選填）", self.ip))
+        lines.addWidget(label(
+            f"連不上時才需要填。這台的 IP：{local_ip()}", "small", wrap=True
+        ))
+        box.addWidget(self.link_box)
+        self.link_menu.currentIndexChanged.connect(self.link_changed)
+        self.code_menu.currentIndexChanged.connect(self.check)
+
+        self.problem = label("", "small", AMBER, wrap=True)
+        box.addWidget(self.problem)
+        line = QHBoxLayout()
+        line.addStretch()
+        line.addWidget(button("取消", self.reject))
+        self.done_button = button("完成", self.accept, "primary")
+        line.addWidget(self.done_button)
+        box.addLayout(line)
+        self.setFixedWidth(520 if loot else 580)
+        self.fill()
+        self.link_box.setVisible(link["on"])
+
+    @staticmethod
+    def row(name, widget):
+        line = QHBoxLayout()
+        line.addWidget(label(name), 1)
+        line.addWidget(widget)
+        line.addSpacing(8)
+        return line
+
+    @staticmethod
+    def choices(items, current):
+        menu = Combo()
+        menu.setFixedWidth(170)
+        for text, value in items:
+            menu.addItem(text, value)
+        menu.setCurrentIndex(menu.findData(current))
+        return menu
+
+    def fill(self):
+        """依模式與連線狀態列出要設定的技能；已經選好的按鍵會保留。"""
+        while self.grid.count():
+            widget = self.grid.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        self.menus = {}
+        slots = profiles.skill_slots(self.content, self.user)
+        self.guide.setText(
+            "依照遊戲裡的按鍵設定，從選單選擇。只需要設定一次。" if slots
+            else "選好職業後，會列出這個職業的技能。"
+        )
+        self.checks = {}                   # 技能名稱 → (代號, 平常開啟, 菁英怪開啟, 給隊友)
+        loot = self.user["mode"] == profiles.LOOT
+        picks = any(kind in (profiles.PICK, profiles.OFF) for *_, kind in slots)
+        uses = {
+            s["name"]: "給隊友" if s["use"] == profiles.SUPPORT else "自己"
+            for s in self.content["team"]["jobs"][self.user["loot_job"]]
+        } if loot else {}
+        job = {} if loot else self.content["jobs"].get(self.user["job"], {})
+        allies = {s["name"] for s in job.get("skills", ()) if s["ally"]}
+        if picks:
+            heads = ((2, "開啟"), (3, "對象")) if loot else ((2, "開啟"), (3, "菁英怪"), (4, "給隊友"))
+            for column, text in (*heads, (5, "按鍵")):
+                self.grid.addWidget(
+                    label(text, "small"), 0, column,
+                    Qt.AlignLeft if column == 5 else Qt.AlignCenter,
+                )
+            self.guide.setText("勾選要使用的技能，再選按鍵；沒有勾選的不會施放。\n" + (
+                "給隊友的技能要開啟下方的雙機連線才能使用。" if loot
+                else "「開啟」平常會維持，「菁英怪」在菁英怪出現時施放，可以只勾一個。\n"
+                "「給隊友」會幫撿物角色補技能，要開啟下方的雙機連線才能使用。"
+            ))
+        for i, (slot, name, icon, kind) in enumerate(slots, 1):
+            picture = QLabel()
+            picture.setFixedSize(30, 30)
+            if icon:
+                picture.setPixmap(QPixmap(str(profiles.BASE_DIR / icon)))
+            menu = self.build_menu(slot, kind == profiles.SPARE)
+            self.grid.addWidget(picture, i, 0)
+            self.grid.addWidget(label(name), i, 1)
+            self.grid.addWidget(menu, i, 5)
+            self.menus[slot] = menu
+            if loot and kind in (profiles.PICK, profiles.OFF):
+                usual = ui.Check(name in self.user["when"])
+                usual.setAccessibleName(f"{name}：開啟")
+                usual.toggled.connect(self.check)
+                self.grid.addWidget(usual, i, 2, Qt.AlignCenter)
+                self.grid.addWidget(label(uses[name], "small"), i, 3, Qt.AlignCenter)
+                if kind == profiles.PICK:
+                    self.checks[name] = slot, usual, None, None
+                else:
+                    usual.setEnabled(False)
+                    menu.setEnabled(False)
+            elif kind == profiles.PICK:
+                when = self.user["when"].get(name)
+                usual = ui.Check(when in (profiles.KEEP, profiles.BOTH))
+                elite = ui.Check(when in (profiles.ELITE, profiles.BOTH))
+                for column, item, text in (
+                    (2, usual, "平常開啟"), (3, elite, "菁英怪出現時施放"),
+                ):
+                    item.setToolTip(text)
+                    item.setAccessibleName(f"{name}：{text}")
+                    item.toggled.connect(self.check)
+                    self.grid.addWidget(item, i, column, Qt.AlignCenter)
+                ally = None
+                if name in allies:
+                    ally = ui.Check(name in self.user["ally"])
+                    ally.setToolTip("撿物角色缺少時，幫他施放")
+                    ally.setAccessibleName(f"{name}：給隊友")
+                    ally.setEnabled(self.user["link"]["on"])
+                    ally.toggled.connect(self.check)
+                    self.grid.addWidget(ally, i, 4, Qt.AlignCenter)
+                self.checks[name] = slot, usual, elite, ally
+            elif picks and slot in profiles.ATTACK_NAMES and name != profiles.ATTACK_NAMES[slot]:
+                self.grid.addWidget(
+                    label(profiles.ATTACK_NAMES[slot], "small"), i, 2, 1, 2, Qt.AlignCenter
+                )
+        # 螢幕較矮時縮小清單，讓「完成」一定看得到
+        room = self.screen().availableGeometry().height() - (
+            590 if self.user["link"]["on"] else 470
+        )
+        rows = len(slots) * 46 + (34 if picks else 12)
+        self.area.setFixedHeight(min(rows, max(190, room)) if slots else 0)
+        self.check()
+
+    def build_menu(self, slot, optional):
+        reserved = {k for m in self.content["maps"] for k in m["hotkeys"].values()}
+        menu = Combo()
+        menu.setFixedWidth(170)
+        menu.setMaxVisibleItems(14)
+        menu.addItem("請選擇", "")
+        if optional:
+            menu.addItem("沒有這個技能", profiles.UNUSED)
+        for _, keys in KEYS:
+            menu.insertSeparator(menu.count())
+            for key in keys:
+                if key not in reserved and profiles.valid_key(key):
+                    menu.addItem(key_name(key), key)
+        menu.setCurrentIndex(max(0, menu.findData(self.keys.get(slot, ""))))
+        menu.currentIndexChanged.connect(self.check)
+        return menu
+
+    def job_changed(self, *_):
+        loot = self.user["mode"] == profiles.LOOT
+        self.user["loot_job" if loot else "job"] = self.job_menu.currentData()
+        self.fill()
+        self.adjustSize()
+
+    def link_changed(self, *_):
+        self.user["link"]["on"] = self.link_menu.currentData()
+        self.link_box.setVisible(self.user["link"]["on"])
+        self.fill()
+        self.adjustSize()
+
+    def check(self, *_):
+        self.keys.update({s: menu.currentData() or "" for s, menu in self.menus.items()})
+        for name, (slot, usual, elite, ally) in self.checks.items():
+            when = {
+                (True, True): profiles.BOTH, (True, False): profiles.KEEP,
+                (False, True): profiles.ELITE,
+            }.get((usual.isChecked(), elite is not None and elite.isChecked()))
+            if when is None:
+                self.user["when"].pop(name, None)
+            else:
+                self.user["when"][name] = when
+            if ally is not None:
+                others = [n for n in self.user["ally"] if n != name]
+                self.user["ally"] = others + [name] * ally.isChecked()
+            self.menus[slot].setEnabled(profiles.picked(self.user, name))
+        self.user["character"] = self.character.text().strip()
+        self.user["link"].update(
+            on=self.link_menu.currentData(), code=self.code_menu.currentData(),
+            ip=self.ip.text().strip(),
+        )
+        problem = profiles.user_problem(self.content, self.user)
+        self.problem.setText(problem)
+        self.done_button.setEnabled(not problem)
+
+
+# ---------- 主畫面 ----------
+class ClientWindow(QWidget):
+    CLOSE_LIMIT = 6.0                      # 關閉時最多等核心幾秒
+
+    def __init__(self, engine, content, user):
+        super().__init__()
+        self.engine, self.content, self.user = engine, content, user
+        self.maps = profiles.maps_for(content, user["mode"])
+        self.relaunch = False              # 核心停止後，用新的設定重新載入
+        self.exit_code = 0
+        self.closing = 0.0
+        self.closed = False
+        self.updating = False
+        self.jobs = queue.Queue()
+
+        self.setObjectName("page")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet(f"QWidget#page {{ background: {ui.BG}; }}")
+        self.setWindowTitle(APP)
+        self.setWindowIcon(ui.app_icon())
+        self.setFixedSize(380, 520)
+        self.build()
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(100)
+        self.tick()
+        self.in_background("check", updates.new_version)
+
+    def build(self):
+        box = QVBoxLayout(self)
+        box.setContentsMargins(22, 18, 22, 16)
+        box.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(ui.Logo(34))
+        head.addWidget(label(APP, "big"))
+        head.addStretch()
+        self.key_button = button("設定", self.edit_setup, keyboard=False)
+        head.addWidget(self.key_button)
+        box.addLayout(head)
+
+        self.update_bar = QFrame()
+        self.update_bar.setObjectName("update")
+        self.update_bar.setStyleSheet(
+            "QFrame#update { background: #18365F; border-radius: 8px; }"
+        )
+        line = QHBoxLayout(self.update_bar)
+        line.setContentsMargins(14, 8, 8, 8)
+        self.update_text = label("有新版本")
+        self.update_button = button("立即更新", self.update_now, "primary", keyboard=False)
+        line.addWidget(self.update_text, 1)
+        line.addWidget(self.update_button)
+        self.update_bar.hide()
+        box.addWidget(self.update_bar)
+
+        modes = QHBoxLayout()
+        modes.setSpacing(8)
+        self.mode_group = QButtonGroup(self)
+        self.mode_buttons = {}
+        for mode, name in MODE_NAMES.items():
+            item = button(name, role="nav", keyboard=False)
+            item.setCheckable(True)
+            item.setStyleSheet("text-align: center; border: 1px solid #2B3B4E;")
+            item.setChecked(mode == self.user["mode"])
+            item.clicked.connect(lambda _=False, m=mode: self.set_mode(m))
+            self.mode_group.addButton(item)
+            self.mode_buttons[mode] = item
+            modes.addWidget(item, 1)
+        box.addLayout(modes)
+        line = QHBoxLayout()
+        line.setSpacing(12)
+        line.addWidget(label("地圖", "muted"))
+        self.map_menu = Combo()
+        self.map_menu.activated.connect(self.set_map)
+        line.addWidget(self.map_menu, 1)
+        box.addLayout(line)
+        self.fill_maps()
+
+        box.addStretch(2)
+        self.state = label("", "title")
+        self.state.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.state)
+        self.hint = label("", "muted", wrap=True)
+        self.hint.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.hint.setFixedHeight(64)
+        box.addWidget(self.hint)
+        box.addStretch(1)
+
+        self.main_button = button("開始", self.press, "primary", keyboard=False)
+        self.main_button.setObjectName("main")
+        self.main_button.setStyleSheet("font-size: 20px; border-radius: 12px; min-height: 44px;")
+        box.addWidget(self.main_button)
+        self.stop_button = button(
+            "安全停止", self.engine.stop, "danger", keyboard=False
+        )
+        box.addWidget(self.stop_button)
+        box.addStretch(1)
+
+        foot = QHBoxLayout()
+        self.link_text = label("", "small")
+        self.version = label(updates.installed_text(), "small")
+        foot.addWidget(self.link_text, 1)
+        foot.addWidget(self.version)
+        box.addLayout(foot)
+
+    # ----- 操作 -----
+    def ready(self):
+        """按鍵都設定好了才能開始；更新後多了新技能時也會要求補上。"""
+        return not profiles.user_problem(self.content, self.user)
+
+    def save(self, user):
+        try:
+            profiles.save_user(user)
+        except OSError as exc:
+            self.warn(f"無法儲存設定：{exc}")
+            return False
+        self.user = user
+        return True
+
+    def fill_maps(self):
+        self.map_menu.clear()
+        self.map_menu.addItem("自動辨識", "")
+        for item in self.maps:
+            self.map_menu.addItem(item["name"], item["name"])
+        self.map_menu.setCurrentIndex(max(0, self.map_menu.findData(self.user["map"])))
+
+    def set_map(self, _=0):
+        name = self.map_menu.currentData()
+        if name == self.user["map"]:
+            return
+        if self.save({**self.user, "map": name}):
+            self.engine.use_library(*profiles.client_maps(self.content, self.user))
+        else:
+            self.fill_maps()
+
+    def set_mode(self, mode):
+        if mode != self.user["mode"] and self.save({**self.user, "mode": mode}):
+            self.maps = profiles.maps_for(self.content, mode)
+            self.fill_maps()
+            self.reload()
+        self.mode_buttons[self.user["mode"]].setChecked(True)
+
+    def reload(self):
+        """模式、按鍵或連線改變：先停止並放開按鍵，再用新的設定載入。"""
+        self.engine.stop()
+        maps, chosen = profiles.client_maps(self.content, self.user)
+        self.engine.configure(
+            maps, profiles.client_settings(self.content, self.user), chosen
+        )
+        self.engine.locked = not self.ready()
+        self.relaunch = True
+
+    def edit_setup(self):
+        self.engine.pause()
+        dialog = SetupDialog(self, self.content, self.user)
+        if dialog.exec() == QDialog.Accepted and dialog.user != self.user:
+            if self.save(dialog.user):
+                self.reload()
+
+    def press(self):
+        if self.engine.status().phase in ACTIVE + (core.LOADING,):
+            self.engine.pause()
+            return
+        if not self.ready():
+            self.edit_setup()
+            return
+        self.engine.start()
+
+    def warn(self, text):
+        box = QMessageBox(self)
+        box.setWindowTitle(APP)
+        box.setText(text)
+        box.addButton("知道了", QMessageBox.AcceptRole)
+        box.exec()
+
+    # ----- 更新 -----
+    def in_background(self, kind, action):
+        def run():
+            try:
+                result = action()
+            except Exception as exc:       # 沒有網路時不能影響使用
+                core.log.warning("更新：%s", exc)
+                result = exc
+            self.jobs.put((kind, result))
+        threading.Thread(target=run, daemon=True).start()
+
+    def update_now(self):
+        self.relaunch = False
+        self.engine.stop()
+        self.updating = True
+        self.update_text.setText("正在下載更新…")
+        self.update_button.hide()
+        self.in_background("install", updates.stage_online)
+
+    def finish_job(self, kind, result):
+        if kind == "check":
+            if isinstance(result, int) and result:
+                self.update_bar.show()
+        elif result is True:
+            self.update_text.setText("正在重新啟動…")
+            self.exit_code = None          # 關閉後由啟動器安裝並重新開啟
+            self.close()
+        else:
+            self.updating = False
+            self.update_button.show()
+            self.update_text.setText("有新版本")
+            reason = str(result) if isinstance(result, updates.UpdateError) else "請確認網路後再試一次"
+            self.warn(f"這次沒有更新：{reason}")
+
+    # ----- 畫面 -----
+    def describe(self, s):
+        """回傳 (標題, 說明, 顏色)。"""
+        if self.updating:
+            return "更新中", "完成後會自動重新開啟", BLUE
+        if s.phase == core.HUMAN:
+            return "需要你處理", "遊戲出現驗證視窗，請先到遊戲裡完成，再按「繼續」", RED
+        if s.phase == core.ERROR:
+            return "發生錯誤", s.detail, RED
+        if self.relaunch:
+            return "準備中", "正在套用設定", BLUE
+        if s.phase == core.STOPPING:
+            return "停止中", "", AMBER
+        if s.phase == core.LOADING:
+            return "準備中", "第一次開啟需要幾秒鐘", BLUE
+        if s.phase == core.WAITING:
+            return "請切到遊戲", "點一下遊戲視窗就會開始動作", AMBER
+        if s.phase in ACTIVE:
+            parts = [s.map_name, ui.clock(s.run_seconds)]
+            if self.looting():
+                parts.append(f"已撿 {s.picked} 個")
+            return f"{MODE_NAMES[self.user['mode']]}中", "　".join(p for p in parts if p), GREEN
+        if not self.ready():
+            return "先完成設定" if self.looting() else "先選擇職業與技能", (
+                "只需要設定一次，之後按「開始」就能使用"
+            ), AMBER
+        if s.phase == core.PAUSED:
+            return "已暫停", self.explain(s), AMBER
+        if s.phase == core.STOPPED:
+            return "已停止", "所有按鍵都已放開", MUTED
+        here = next((m for m in self.maps if m["name"] == s.map_name), None)
+        if here is None:
+            return "尚未偵測到地圖", self.where(), MUTED
+        if self.looting():
+            return "可以開始", f"{here['name']}\n按「開始」後，點一下遊戲視窗", GREEN
+        relative = profiles.active_route(here)["mode"] == "relative"
+        return "可以開始", f"{here['name']}\n" + (here["tip"] or (
+            "請先站到路線的起點，再按「開始」" if relative
+            else "按「開始」後，點一下遊戲視窗"
+        )), GREEN
+
+    def looting(self):
+        return self.user["mode"] == profiles.LOOT
+
+    def where(self):
+        """要去哪張地圖；地圖很多時不全部列出。"""
+        chosen = self.map_menu.currentData()
+        if chosen:
+            return f"請到「{chosen}」，並展開小地圖"
+        names = [m["name"] for m in self.maps]
+        more = f" 等 {len(names)} 張地圖" if len(names) > 3 else ""
+        return f"請到：{'、'.join(names[:3])}{more}，並展開小地圖"
+
+    def explain(self, s):
+        if "支援的地圖" in s.detail:
+            return "這裡不是支援的地圖。" + self.where()
+        if "目前的地圖不是" in s.detail:
+            return f"{s.detail}。請移動過去，或改選其他地圖"
+        return f"{s.detail}，按「繼續」恢復" if s.detail else "按「繼續」恢復"
+
+    def tick(self):
+        while not self.jobs.empty():
+            self.finish_job(*self.jobs.get_nowait())
+        while not self.engine.events.empty():
+            self.engine.events.get_nowait()  # 客戶版不顯示紀錄，內容仍會寫進紀錄檔
+
+        if self.closing:
+            if not self.engine.alive or time.monotonic() - self.closing > self.CLOSE_LIMIT:
+                self.closed = True
+                self.timer.stop()
+                self.close()
+            return
+
+        if self.relaunch and not self.engine.alive:
+            self.relaunch = False
+            self.engine.launch()
+
+        s = self.engine.status()
+        title, hint, color = self.describe(s)
+        self.state.setText(title)
+        ui.set_color(self.state, color)
+        self.hint.setText(hint)
+        self.hint.setToolTip(hint)
+
+        running = s.phase in ACTIVE + (core.LOADING,)
+        self.main_button.setText(
+            "暫停" if s.phase in ACTIVE else "載入中…" if s.phase == core.LOADING
+            else "開始設定" if not self.ready()
+            else "繼續" if s.phase in (core.PAUSED, core.HUMAN) else "開始"
+        )
+        self.main_button.setEnabled(
+            not self.updating and not self.relaunch and s.phase not in (core.LOADING, core.STOPPING)
+        )
+        self.stop_button.setEnabled(s.phase in ACTIVE + (core.PAUSED, core.HUMAN))
+        idle = not running and not self.updating and s.phase != core.STOPPING
+        self.key_button.setEnabled(idle)
+        for mode, item in self.mode_buttons.items():
+            item.setEnabled(idle and bool(profiles.maps_for(self.content, mode)))
+        self.map_menu.setEnabled(idle)
+        self.link_text.setText(f"雙機連線：{s.link or '準備中'}" if self.user["link"]["on"] else "")
+        ui.set_color(self.link_text, GREEN if "已和" in s.link else MUTED)
+
+    def closeEvent(self, event):
+        """先停止動作並放開所有按鍵，確認結束後才真的關閉。"""
+        if self.closed:
+            self.engine._send_key_ups()
+            event.accept()
+            return
+        event.ignore()
+        if not self.closing:
+            self.closing = time.monotonic()
+            self.engine.stop()
+            self.setEnabled(False)

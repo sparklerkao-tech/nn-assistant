@@ -1,0 +1,18 @@
+@echo off
+cd /d "%~dp0"
+where python >nul 2>nul
+if errorlevel 1 (
+  echo Python not found. Please install Python 3.12 and check "Add python.exe to PATH".
+  pause
+  exit /b 1
+)
+python -c "import importlib.util as u,sys;sys.exit(any(u.find_spec(m) is None for m in (\"PySide6\",\"ultralytics\",\"cv2\",\"mss\",\"pydirectinput\",\"keyboard\",\"numpy\")))"
+if errorlevel 1 (
+  echo First run: installing packages, please wait a few minutes...
+  python -m pip install PySide6-Essentials ultralytics opencv-python mss pydirectinput keyboard numpy
+  if errorlevel 1 (
+    pause
+    exit /b 1
+  )
+)
+start "" pythonw nn_update.py

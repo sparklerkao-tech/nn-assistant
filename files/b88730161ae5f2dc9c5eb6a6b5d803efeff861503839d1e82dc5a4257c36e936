@@ -1,0 +1,841 @@
+# -*- coding: utf-8 -*-
+"""NN小助手的地圖設定：預設值、檢查、存取，以及轉成執行核心的參數。
+
+開發者：nn_profiles 資料夾裡一個 JSON 就是一張地圖（路線、攻擊模式與技能）。
+nn_jobs.json 是打怪職業的技能，nn_team.json 是撿物道具與撿物職業的技能，所有地圖共用；撿物路線沿用 maps 資料夾。
+客戶：只會拿到發布出來的 nn_content.json，自己的選擇存在 nn_user.json。
+"""
+
+import copy
+import hashlib
+import ipaddress
+import json
+import re
+from pathlib import Path
+
+import qa_dual as dual
+
+qa = dual.qa
+BASE_DIR = Path(__file__).resolve().parent
+PROFILE_DIR = BASE_DIR / "nn_profiles"
+STATE_FILE = PROFILE_DIR / "_目前使用.txt"
+DEFAULT_NAME = "預設"
+CONTENT_FILE = BASE_DIR / "nn_content.json"
+USER_FILE = BASE_DIR / "nn_user.json"
+TEAM_FILE = BASE_DIR / "nn_team.json"
+JOBS_FILE = BASE_DIR / "nn_jobs.json"
+LOOT_DIR = dual.LOG_DIR / "loot_maps"       # 客戶端展開撿物路線的位置
+ICON_PATTERN = re.compile(r"ui_templates/[A-Za-z0-9_]+\.png")
+UNUSED = "-"                               # 客戶選擇「沒有這個技能」
+ATTACK, LOOT = "attack", "loot"            # 客戶的使用模式
+SUPPORT, SELF = "support", "self"
+TEAM_USES = {
+    SUPPORT: "施放給隊友", SELF: "自己使用",
+}
+ROUTE_KEYS = ("ropes", "floors", "gaps", "links")
+PAIR_CODES = 20
+LOOT_KEYS = {"pickup": "z", "jump": "alt", "teleport": UNUSED}  # 設定畫面先幫客戶選好的
+DEFAULT_JOB, DEFAULT_LOOTER = "英雄", "主教"
+KEEP, BOTH, ELITE = "keep", "both", "elite"
+WHEN = {KEEP: "平常維持", BOTH: "平常＋菁英怪出現時", ELITE: "只在菁英怪出現時"}
+# 必填、勾選才用、可以選「沒有這個技能」、目前不能用（沒有開啟雙機連線）
+NEED, PICK, SPARE, OFF = "need", "pick", "spare", "off"
+ATTACK_NAMES = {"area": "範圍攻擊技能", "single": "單體攻擊技能"}
+FACINGS = ("auto", "left", "right")
+
+
+# ---------- 預設值 ----------
+def station(name, x, dwell=(45.0, 60.0), **extra):
+    return {
+        "name": name, "x": x, "facing": "auto", "dwell": list(dwell),
+        "area": True, "elite": True, "safe": False, **extra,
+    }
+
+
+def sweep_route(dwell=(45.0, 60.0)):
+    return {"name": "左右掃蕩", "mode": "relative", "stations": [
+        station("原點", 0, dwell, safe=True),
+        station("左內側", -5, dwell),
+        station("左外側", -10, dwell),
+        station("原點", 0, dwell),
+        station("右內側", 5, dwell),
+        station("右外側", 10, dwell),
+        station("原點", 0, dwell),
+    ]}
+
+
+def patrol_route(dwell=(45.0, 60.0)):
+    return {"name": "單向巡邏", "mode": "relative", "stations": [
+        station("最左", -10, dwell),
+        station("左中", -5, dwell),
+        station("原點", 0, dwell, safe=True),
+        station("右中", 5, dwell),
+        station("最右", 10, dwell),
+    ]}
+
+
+def one_side_route(side, dwell=(45.0, 60.0)):
+    sign, word = (-1, "左") if side == "left" else (1, "右")
+    return {"name": f"{word}側掃蕩", "mode": "relative", "stations": [
+        station("原點", 0, dwell, safe=True),
+        station(f"{word}內側", 5 * sign, dwell),
+        station(f"{word}外側", 10 * sign, dwell),
+        station("原點", 0, dwell),
+    ]}
+
+
+TEMPLATES = {
+    "左右掃蕩": sweep_route,
+    "單向巡邏": patrol_route,
+    "左側掃蕩": lambda: one_side_route("left"),
+    "右側掃蕩": lambda: one_side_route("right"),
+}
+
+
+def blank_attack():
+    """攻擊技能顯示給客戶看的名稱與圖示。"""
+    # 輔助技能另有 picture：給客戶看的圖；icon 是拿來和遊戲畫面比對的圖
+    return {slot: {"name": name, "icon": ""} for slot, name in ATTACK_NAMES.items()}
+
+
+def default_profile():
+    """以 settings.json 為底建立設定檔；讀不到就用核心的預設值。"""
+    try:
+        found = dual.SETTINGS_FILE.is_file()
+        old = dual.load_settings() if found else dual.default_settings()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        old = dual.default_settings()
+
+    cfg = qa.CONFIG
+    dwell = [float(v) for v in old["AREA_SKILL_HOLD"]]
+    routes = [sweep_route(dwell), patrol_route(dwell)]
+    active = routes[0]["name"]
+    goes_left = max(old["PATROL_STEPS_LEFT"]) > 0
+    goes_right = max(old["PATROL_STEPS_RIGHT"]) > 0
+
+    # 原本就設定不往某一側走，可能是那一側沒有平台，不能預設走過去
+    if goes_left != goes_right:
+        routes.insert(0, one_side_route("left" if goes_left else "right", dwell))
+        active = routes[0]["name"]
+
+    return {
+        "title": [],                       # 小地圖上的地圖名稱圖樣，用來自動辨識地圖
+        "tip": "",                         # 顯示給客戶看的說明
+        "window_title": old["WINDOW_TITLE"],
+        "hotkeys": {"pause": old["HOTKEY_PAUSE"], "exit": old["HOTKEY_EXIT"]},
+        "job": DEFAULT_JOB,                # 技能屬於職業，存檔時會寫回 nn_jobs.json
+        "attack": blank_attack(),
+        "keys": {"area": old["AREA_SKILL_KEY"], "single": old["SINGLE_SKILL_KEY"]},
+        "strategy": {
+            "attack_range": cfg["ATTACK_RANGE_PX"],
+            "release_range": cfg["ATTACK_RELEASE_PX"],
+            "turn_min": cfg["TURN_MIN_PX"],
+            "confirm_frames": cfg["ELITE_CONFIRM_FRAMES"],
+            "lost_seconds": 1.5,
+            "reposition_delay": 0.5,
+            "confidence": old["ELITE_CONF_THRESHOLD"],
+        },
+        "skills": [
+            {
+                "name": s["name"],
+                "enabled": old["buffs"][s["name"]]["enabled"],
+                "key": old["buffs"][s["name"]]["key"],
+                "duration": float(old["buffs"][s["name"]]["duration"]),
+                "cooldown": 0.0,
+                "lead": float(old["BUFF_RECAST_LEAD"]),
+                "icon": s["icon"],
+                "picture": "",
+                "when": BOTH if old["buffs"][s["name"]]["elite"] else KEEP,
+                "ally": False,
+            }
+            for s in cfg["BUFF_SKILLS"]
+        ],
+        "route": active,
+        "routes": routes,
+        "safety": {
+            "blur_pause": False,
+            "player_pause": True,
+            "player_seconds": 10.0,
+            "map_pause": True,
+            "map_seconds": 10.0,
+        },
+        "link": bool(old["NETWORK"]["ENABLED"]),
+        "save_samples": bool(old["SAVE_ELITE_SAMPLES"]),
+    }
+
+
+# ---------- 檢查 ----------
+def valid_key(key):
+    try:
+        qa.scan_code(key)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def valid_hotkey(key):
+    try:
+        qa.keyboard.parse_hotkey(key)
+        return bool(key)
+    except (ValueError, TypeError):
+        return False
+
+
+def active_route(profile):
+    return next(r for r in profile["routes"] if r["name"] == profile["route"])
+
+
+def problems(profile):
+    """回傳所有設定問題的說明；空清單代表可以使用。"""
+    out = []
+    strategy = profile["strategy"]
+
+    if not profile["window_title"].strip():
+        out.append("遊戲視窗標題不能空白")
+
+    pause, stop = profile["hotkeys"]["pause"], profile["hotkeys"]["exit"]
+    for label, key in (("開始／暫停熱鍵", pause), ("安全停止熱鍵", stop)):
+        if not valid_hotkey(key):
+            out.append(f"{label}「{key}」無法使用")
+    if pause == stop:
+        out.append("開始／暫停與安全停止不能用同一個熱鍵")
+
+    if strategy["release_range"] <= strategy["attack_range"]:
+        out.append("「放開技能距離」必須大於「進入攻擊距離」")
+    if strategy["turn_min"] >= strategy["attack_range"]:
+        out.append("「轉身判定距離」必須小於「進入攻擊距離」")
+
+    used = {}
+    keys = [("範圍技能", profile["keys"]["area"]), ("單體技能", profile["keys"]["single"])]
+    keys += [(s["name"], s["key"]) for s in profile["skills"] if s["enabled"]]
+    keys += [("移動", "left"), ("移動", "right")]
+
+    for label, key in keys:
+        if not valid_key(key):
+            out.append(f"「{label}」的按鍵「{key}」不支援")
+        elif key in (pause, stop):
+            out.append(f"「{label}」和熱鍵使用了相同的按鍵 {key}")
+        elif key in used:
+            out.append(f"「{used[key]}」和「{label}」使用了相同的按鍵 {key}")
+        used[key] = label
+
+    names = [s["name"].strip() for s in profile["skills"]]
+    if "" in names:
+        out.append("技能名稱不能空白")
+    if len(names) != len(set(names)):
+        out.append("有重複的技能名稱")
+    for skill in profile["skills"]:
+        if skill["duration"] <= skill["lead"]:
+            out.append(f"「{skill['name']}」的持續時間必須大於提前補放秒數")
+
+    names = [r["name"].strip() for r in profile["routes"]]
+    if "" in names or len(names) != len(set(names)):
+        out.append("路線名稱不能空白或重複")
+    if profile["route"] not in names:
+        out.append("請選擇要使用的路線")
+
+    for route in profile["routes"]:
+        if not route["stations"]:
+            out.append(f"路線「{route['name']}」至少要有一個站點")
+        for i, item in enumerate(route["stations"], 1):
+            where = f"路線「{route['name']}」第 {i} 站"
+            if not item["name"].strip():
+                out.append(f"{where}的名稱不能空白")
+            if item["dwell"][0] > item["dwell"][1]:
+                out.append(f"{where}的最短停留時間不能大於最長")
+
+    return out
+
+
+def upgrade_skill(skill):
+    """舊版只有「菁英重放」開關，換成施放時機。"""
+    skill = dict(skill)
+    if "elite" in skill:
+        skill.setdefault("when", BOTH if skill.pop("elite") else KEEP)
+    return skill
+
+
+def normalize(data):
+    """補上缺少的欄位，讓舊版設定檔也能使用；內容不合法時丟出 ValueError。"""
+    try:
+        out = dual.merge(default_profile(), data)
+        blank = station("站點", 0)
+        out["routes"] = [
+            {
+                "name": str(r["name"]),
+                "mode": "absolute" if r.get("mode") == "absolute" else "relative",
+                "stations": [{**copy.deepcopy(blank), **s} for s in r["stations"]],
+            }
+            for r in out["routes"]
+        ]
+        skill = {"name": "", "enabled": True, "key": "", "duration": 180.0, "cooldown": 0.0,
+                 "lead": 10.0, "icon": "", "picture": "", "when": KEEP,
+                 "ally": False}            # ally：可以施放給撿物角色
+        out["skills"] = [{**skill, **upgrade_skill(s)} for s in out["skills"]]
+        if any(s["when"] not in WHEN for s in out["skills"]):
+            raise ValueError("技能的施放時機不正確")
+        for route in out["routes"]:
+            for item in route["stations"]:
+                item["x"] = float(item["x"])
+                item["dwell"] = [max(0.0, float(v)) for v in item["dwell"]]
+                if len(item["dwell"]) != 2 or item["facing"] not in FACINGS:
+                    raise ValueError("站點內容不正確")
+        issues = problems(out)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError(f"設定檔內容不完整：{exc}") from None
+
+    if issues:
+        raise ValueError("；".join(issues))
+    return out
+
+
+# ---------- 存取 ----------
+def safe_name(name):
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', "", name).strip(" ._")
+    return name[:40]
+
+
+def path_of(name):
+    return PROFILE_DIR / f"{name}.json"
+
+
+def names():
+    return sorted(p.stem for p in PROFILE_DIR.glob("*.json"))
+
+
+def save(name, profile):
+    PROFILE_DIR.mkdir(exist_ok=True)
+    jobs = load_jobs()
+    jobs[profile["job"]] = job_of(profile)
+    write_json(JOBS_FILE, jobs)
+    write_json(path_of(name), profile)
+
+
+def load(name):
+    """技能以職業檔為準，所以在任何一張地圖改了技能，其他地圖也會一起更新。"""
+    profile = normalize(json.loads(path_of(name).read_text(encoding="utf-8-sig")))
+    jobs = load_jobs()
+    if jobs:
+        job = profile["job"] if profile["job"] in jobs else next(iter(jobs))
+        profile = normalize({**profile, "job": job, **jobs[job]})
+    return profile
+
+
+# ---------- 職業 ----------
+def job_of(profile):
+    return copy.deepcopy({"attack": profile["attack"], "skills": profile["skills"]})
+
+
+def load_jobs():
+    """{職業: {"attack": 攻擊技能的名稱與圖示, "skills": [...]}}"""
+    try:
+        jobs = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(jobs, dict):
+        raise ValueError(f"{JOBS_FILE.name} 格式不正確")
+    return {str(k): {"attack": v["attack"], "skills": v["skills"]} for k, v in jobs.items()}
+
+
+def delete_job(name):
+    jobs = load_jobs()
+    jobs.pop(name, None)
+    write_json(JOBS_FILE, jobs)
+
+
+def jobs_problems(jobs):
+    """回傳 (不能發布的原因, 只需留意的事項)。"""
+    errors, notes = [], []
+    if not jobs:
+        errors.append("還沒有任何職業")
+    for name, job in jobs.items():
+        missing = []
+        for item in [*job["attack"].values(), *job["skills"]]:
+            if not item["icon"]:
+                missing.append(item["name"])
+            elif not publishable(item["icon"]):
+                errors.append(f"{name}：「{item['name']}」的圖示請重新選擇")
+            if item.get("picture") and not publishable(item["picture"]):
+                errors.append(f"{name}：「{item['name']}」的圖示請重新選擇")
+        if missing:
+            notes.append(f"{name}：{'、'.join(missing)} 還沒有圖示，客戶只會看到文字")
+    return errors, notes
+
+
+def remember(name):
+    PROFILE_DIR.mkdir(exist_ok=True)
+    STATE_FILE.write_text(name, encoding="utf-8")
+
+
+def load_last():
+    """回傳 (名稱, 設定檔, 警告文字)；檔案損壞時保留原檔，改用預設值開啟。"""
+    try:
+        name = STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        name = DEFAULT_NAME
+
+    if not path_of(name).is_file():
+        name = DEFAULT_NAME
+
+    if path_of(name).is_file():
+        try:
+            return name, load(name), ""
+        except (OSError, ValueError) as exc:
+            fallback = f"{name}（還原預設）"
+            return fallback, default_profile(), f"設定檔「{name}」無法使用，已改用預設值：{exc}"
+
+    profile = default_profile()
+    learned = learned_maps()
+    if len(learned) == 1:                  # 先前只學過一張地圖，直接沿用它的名稱
+        (name, profile["title"]), = learned.items()
+    save(name, profile)
+    remember(name)
+    return name, profile, ""
+
+
+def learned_maps():
+    """舊工具學過的地圖：{名稱: 名稱圖樣}。"""
+    out = {}
+    for path in dual.MAPS_DIR.glob("*.json"):
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))["title"]
+            dual.MapBook.decode(rows)
+            out[safe_name(path.stem)] = rows
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+# ---------- 撿物角色與雙機連線 ----------
+def default_team():
+    return {"item_name": "", "confidence": 0.35, "jobs": {DEFAULT_LOOTER: []}}
+
+
+def team_skills(team):
+    """所有撿物職業的技能；打怪角色不知道對方的職業，所以全部監看。"""
+    out = {}
+    for skill in (s for skills in team["jobs"].values() for s in skills):
+        out.setdefault((skill["name"], skill["use"]), skill)
+    return list(out.values())
+
+
+def team_problems(team):
+    out = []
+    if not team["item_name"].strip():
+        out.append("撿物：請填寫要撿的道具名稱")
+    if not team["jobs"]:
+        out.append("撿物：還沒有任何職業")
+    for job, skills in team["jobs"].items():
+        seen = set()
+        for skill in skills:
+            name = skill["name"].strip()
+            if not name:
+                out.append(f"{job}：技能名稱不能空白")
+            if name in seen:
+                out.append(f"{job}：「{name}」重複了")
+            seen.add(name)
+            if skill["use"] not in TEAM_USES or skill["duration"] <= 0:
+                out.append(f"{job}：「{name}」的設定不正確")
+            if any(skill[k] and not publishable(skill[k]) for k in ("icon", "picture")):
+                out.append(f"{job}：「{name}」的圖示請重新選擇")
+    return out
+
+
+def normalize_team(data):
+    team = {**default_team(), **data}
+    team["confidence"] = float(team["confidence"])
+    team["jobs"] = {
+        str(job): [
+            {
+                "name": str(s["name"]), "use": s["use"], "duration": float(s["duration"]),
+                "icon": str(s.get("icon", "")), "picture": str(s.get("picture", "")),
+            }
+            for s in skills
+        ]
+        for job, skills in team["jobs"].items()
+    }
+    return team
+
+
+def load_team():
+    try:
+        return normalize_team(json.loads(TEAM_FILE.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return default_team()
+
+
+def save_team(team):
+    write_json(TEAM_FILE, team)
+
+
+def write_json(path, data):
+    """先寫到暫存檔再取代，避免寫到一半中斷而弄壞檔案。"""
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def find_loot(title):
+    """從 maps 資料夾找這張地圖最完整的撿物路線；沒有時回傳 None。"""
+    try:
+        mask = dual.MapBook.decode(title)
+    except (ValueError, IndexError):
+        return None
+
+    found = []
+    for path in dual.MAPS_DIR.glob("*.json"):
+        try:
+            data = dual.MapBook.read(path)
+            if dual.MapBook.similar(mask, dual.MapBook.decode(data["title"])) >= dual.MapBook.SIMILAR:
+                found.append({key: data[key] for key in ROUTE_KEYS})
+        except (OSError, ValueError, KeyError):
+            continue
+    found = [r for r in found if r["ropes"] or r["floors"]]
+    return max(
+        found, key=lambda r: (len(r["floors"]), len(r["ropes"]) + len(r["links"])),
+        default=None,
+    )
+
+
+def import_loot(path, title):
+    """匯入另一台電腦學到的路線；必須是同一張地圖。"""
+    data = dual.MapBook.read(Path(path))
+    try:
+        mask = dual.MapBook.decode(data["title"])
+        same = dual.MapBook.similar(mask, dual.MapBook.decode(title))
+    except (KeyError, IndexError):
+        raise ValueError("檔案裡沒有地圖名稱") from None
+    if same < dual.MapBook.SIMILAR:
+        raise ValueError("這個檔案是別張地圖的路線")
+
+    dual.MAPS_DIR.mkdir(exist_ok=True)
+    base = safe_name(Path(path).stem) or "地圖"
+    target, number = dual.MAPS_DIR / f"{base}.json", 2
+    while target.exists():                 # 不覆蓋原本學到的路線
+        target = dual.MAPS_DIR / f"{base}_{number}.json"
+        number += 1
+    write_json(target, data)
+
+
+def loot_text(route):
+    return f"{len(route['ropes'])} 條繩子、{len(route['floors'])} 個平台"
+
+
+# ---------- 發布給客戶的內容 ----------
+def publishable(icon):
+    return bool(ICON_PATTERN.fullmatch(icon)) and not icon_problem(icon)
+
+
+def publish_problems(maps):
+    """回傳 (不能發布的原因, 只需留意的事項)；maps 為 {名稱: 設定}。"""
+    errors, notes, seen = [], [], []
+
+    for name, profile in maps.items():
+        errors += [f"{name}：{text}" for text in problems(profile)]
+        try:
+            mask = dual.MapBook.decode(profile["title"])
+        except (ValueError, IndexError):
+            errors.append(f"{name}：還沒記錄地圖名稱，客戶端無法辨識")
+            continue
+
+        for other, known in seen:
+            if dual.MapBook.similar(mask, known) >= dual.MapBook.SIMILAR:
+                errors.append(f"{name}：和「{other}」是同一張地圖")
+        seen.append((name, mask))
+
+        if active_route(profile)["mode"] == "relative":
+            notes.append(f"{name}：路線以開始時的位置為起點，客戶必須先站到正確的位置")
+        if find_loot(profile["title"]) is None:
+            notes.append(f"{name}：沒有撿物路線，客戶在這張地圖只能打怪")
+    return errors, notes
+
+
+def write_content(maps, team, jobs):
+    """只放客戶用得到的內容：每張地圖目前使用的路線、撿物路線，和各職業的技能。"""
+    out = []
+    for name, profile in maps.items():
+        item = copy.deepcopy(profile)
+        item.update(
+            name=name, routes=[active_route(item)], link=False, save_samples=False,
+            skills=[], loot=find_loot(item["title"]),
+        )
+        out.append(item)
+    text = json.dumps(
+        {"maps": out, "jobs": jobs, "team": team}, ensure_ascii=False, indent=1
+    )
+    CONTENT_FILE.write_text(text, encoding="utf-8")
+
+
+def load_content():
+    """讀取發布的內容；有問題時直接報錯，讓啟動器退回上一版。"""
+    data = json.loads(CONTENT_FILE.read_text(encoding="utf-8"))
+    maps = [normalize(item) for item in data["maps"]]
+    if not maps:
+        raise ValueError("沒有任何地圖")
+    for item in maps:
+        dual.MapBook.decode(item["title"])  # 沒有名稱圖樣就無法辨識地圖
+    jobs = {}
+    for name, job in data["jobs"].items():
+        checked = normalize({**maps[0], "job": name, **job})
+        jobs[name] = {"attack": checked["attack"], "skills": checked["skills"]}
+    return {"maps": maps, "jobs": jobs, "team": normalize_team(data["team"])}
+
+
+def maps_for(content, mode):
+    """這個模式可以使用的地圖。"""
+    return [m for m in content["maps"] if mode == ATTACK or m.get("loot")]
+
+
+def loot_file(item):
+    """把發布的撿物路線展開成檔案；沒有更新時保留執行中補上的細節。"""
+    data = {"title": item["title"], **item["loot"]}
+    mark = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
+    path = LOOT_DIR / f"{safe_name(item['name'])}.json"
+    try:
+        if json.loads(path.read_text(encoding="utf-8"))["published"] == mark:
+            return path
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    LOOT_DIR.mkdir(parents=True, exist_ok=True)
+    write_json(path, {**data, "published": mark})
+    return path
+
+
+# ---------- 客戶的選擇 ----------
+def default_user():
+    return {
+        "mode": ATTACK,
+        "job": "",
+        "loot_job": "",                    # 空白代表用第一個撿物職業
+        "when": {},                        # 技能名稱 → 施放時機；沒有勾選的不在裡面，一律不施放
+        "ally": [],                        # 雙機連線時，打怪角色要幫撿物角色放的技能
+        "map": "",                         # 空白代表自動辨識
+        "character": "",
+        "link": {"on": False, "code": 1, "ip": ""},
+        "keys": {ATTACK: {}, LOOT: {}},
+    }
+
+
+def loot_job(content, user):
+    jobs = content["team"]["jobs"]
+    return user["loot_job"] if user["loot_job"] in jobs else next(iter(jobs))
+
+
+def skill_slots(content, user):
+    """目前模式要設定的技能：[(代號, 名稱, 圖示, 類型)]。"""
+    team, linked = content["team"], user["link"]["on"]
+    if user["mode"] == LOOT:
+        out = [("pickup", "撿取道具", "", NEED), ("jump", "跳躍", "", NEED),
+               ("teleport", "瞬間移動", "", SPARE)]
+        out += [
+            (f"skill:{s['name']}", s["name"], s["picture"] or s["icon"],
+             PICK if linked or s["use"] == SELF else OFF)
+            for s in team["jobs"][loot_job(content, user)]
+        ]
+    else:
+        job = content["jobs"].get(user["job"])
+        if job is None:
+            return []
+        out = [
+            (slot, job["attack"][slot]["name"] or name, job["attack"][slot]["icon"], NEED)
+            for slot, name in ATTACK_NAMES.items()
+        ]
+        out += [
+            (f"skill:{s['name']}", s["name"], s["picture"] or s["icon"], PICK)
+            for s in job["skills"]
+        ]
+    return out
+
+
+def load_user():
+    """讀不到或內容不正確的項目用預設值。"""
+    user = default_user()
+    try:
+        data = json.loads(USER_FILE.read_text(encoding="utf-8"))
+        keys = data.get("keys", {})
+        if any(isinstance(v, str) for v in keys.values()):
+            data = {"keys": {ATTACK: keys}}    # 舊版只有打怪的按鍵
+        user = dual.merge(user, data)
+        for mode in (ATTACK, LOOT):
+            user["keys"][mode] = {str(k): str(v) for k, v in user["keys"][mode].items()}
+        for name in ("map", "character", "job", "loot_job"):
+            user[name] = str(user[name])
+        user["ally"] = [str(name) for name in user["ally"]]
+        user["when"] = {str(k): v for k, v in user["when"].items() if v in WHEN}
+        link = user["link"]
+        user["link"] = {
+            "on": bool(link["on"]), "ip": str(link["ip"]),
+            "code": min(PAIR_CODES, max(1, int(link["code"]))),
+        }
+        if user["mode"] not in (ATTACK, LOOT):
+            user["mode"] = ATTACK
+        return user
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return default_user()
+
+
+def save_user(user):
+    write_json(USER_FILE, user)
+
+
+def picked(user, name):
+    """客戶有沒有勾選這個技能。"""
+    helping = user["mode"] == ATTACK and user["link"]["on"] and name in user["ally"]
+    return name in user["when"] or helping
+
+
+def ally_skills(content, user):
+    """打怪角色可以施放給撿物角色的技能。
+
+    打怪的這台只放客戶勾選的；撿物的這台不知道對方的職業，所以全部監看，
+    對方沒有勾選時會回覆拒絕。
+    """
+    mine = user["mode"] == ATTACK
+    jobs = content["jobs"]
+    source = [jobs[user["job"]]] if mine and user["job"] in jobs else [] if mine else jobs.values()
+    out = {}
+    for skill in (s for job in source for s in job["skills"] if s["ally"]):
+        key = user["keys"][ATTACK].get(f"skill:{skill['name']}", "") if mine else "1"
+        out.setdefault(skill["name"], {
+            "name": skill["name"], "key": key, "duration": skill["duration"],
+            "enabled": not mine or skill["name"] in user["ally"] and valid_key(key),
+            "icon": "" if icon_problem(skill["icon"]) else skill["icon"],
+        })
+    return list(out.values())
+
+
+def user_problem(content, user):
+    """客戶設定的第一個問題；沒有問題時回傳空字串。"""
+    if user["mode"] == ATTACK and user["job"] not in content["jobs"]:
+        return "請先選擇職業"
+    used, keys = {}, user["keys"][user["mode"]]
+    reserved = {k for m in content["maps"] for k in m["hotkeys"].values()}
+    reserved |= {"left", "right", "up", "down"}
+    for slot, name, _, kind in skill_slots(content, user):
+        key = keys.get(slot, "")
+        if kind == OFF or kind == SPARE and key == UNUSED or (
+            kind == PICK and not picked(user, name)
+        ):
+            continue
+        if not valid_key(key) or key in reserved:
+            return f"請選擇「{name}」的按鍵"
+        if key in used:
+            return f"「{used[key]}」和「{name}」選了相同的按鍵"
+        used[key] = name
+
+    if user["link"]["on"] and user["link"]["ip"].strip():
+        try:
+            ipaddress.IPv4Address(user["link"]["ip"].strip())
+        except ValueError:
+            return "另一台的 IP 格式不正確，例如 192.168.1.20；不確定可以留空"
+    return ""
+
+
+def client_maps(content, user):
+    """回傳 (核心可以使用的地圖, 是否由客戶指定)，按鍵已換成客戶的。"""
+    maps = maps_for(content, user["mode"])
+    chosen = [m for m in maps if m["name"] == user["map"]]
+    out = copy.deepcopy(chosen or maps)
+    if user["mode"] == ATTACK and not user_problem(content, user):
+        keys = user["keys"][ATTACK]
+        for item in out:
+            item["keys"] = {"area": keys["area"], "single": keys["single"]}
+            item["job"] = user["job"]
+            item["skills"] = copy.deepcopy(content["jobs"][user["job"]]["skills"])
+            for skill in item["skills"]:
+                skill["enabled"] = skill["name"] in user["when"]
+                if skill["enabled"]:
+                    skill["when"] = user["when"][skill["name"]]
+                    skill["key"] = keys[f"skill:{skill['name']}"]
+    return out, bool(chosen)
+
+
+def client_settings(content, user):
+    """轉成 qa_dual 的 settings：連線、撿物，以及兩個角色互相補的技能。"""
+    settings = dual.default_settings()
+    team, link, keys = content["team"], user["link"], user["keys"][user["mode"]]
+    loot = user["mode"] == LOOT
+
+    def skills(use, mine):
+        """mine：由這台施放的技能，沒有設定就停用；對方施放的只需要監看。"""
+        source = team["jobs"][loot_job(content, user)] if loot else team_skills(team)
+        out = []
+        for skill in source:
+            if skill["use"] != use:
+                continue
+            key = keys.get(f"skill:{skill['name']}", UNUSED) if mine else "1"
+            chosen = not (mine and loot) or skill["name"] in user["when"]
+            out.append({
+                "name": skill["name"],
+                "enabled": chosen and key != UNUSED and valid_key(key),
+                "key": key, "duration": skill["duration"],
+                "icon": "" if icon_problem(skill["icon"]) else skill["icon"],
+            })
+        return out
+
+    settings["MODE"] = "LOOTER" if loot else "ATTACKER"
+    settings["NETWORK"].update(
+        ENABLED=link["on"], PAIR_CODE=f"nn-{link['code']}", PEER_IP=link["ip"].strip()
+    )
+    settings["SUPPORT_BUFFS"] = skills(SUPPORT, loot) if link["on"] else []
+    settings["ATTACKER_BUFFS"] = ally_skills(content, user) if link["on"] else []
+    settings["SELF_BUFFS"] = skills(SELF, True) if loot else []
+    teleport = keys.get("teleport", UNUSED)
+    settings["LOOTER"].update(
+        ITEM_NAME=team["item_name"], ITEM_CONFIDENCE=team["confidence"],
+        CHARACTER_NAME=user["character"].strip(),
+        PICKUP_KEY=keys.get("pickup", "z"), JUMP_KEY=keys.get("jump", "alt"),
+        TELEPORT_KEY="" if teleport == UNUSED else teleport,
+    )
+    return settings
+
+
+# ---------- 轉成核心參數 ----------
+def icon_problem(path):
+    """圖示檔的問題說明；可以使用時回傳空字串。"""
+    if not path:
+        return "未設定圖示"
+    try:
+        image = qa.read_gray(qa.resolve(path))
+    except FileNotFoundError:
+        return "找不到圖示檔"
+    except (OSError, ValueError):
+        return "圖示檔無法讀取"
+    if min(image.shape) < 12 or max(image.shape) > 80:
+        return "圖示尺寸不合（應為 12～80 像素）"
+    return ""
+
+
+def core_config(profile):
+    cfg = copy.deepcopy(qa.CONFIG)
+    strategy, safety = profile["strategy"], profile["safety"]
+    skills = [s for s in profile["skills"] if s["enabled"]]
+
+    cfg.update({
+        "START_PAUSED": True,
+        "HOTKEY_PAUSE": profile["hotkeys"]["pause"],
+        "HOTKEY_EXIT": profile["hotkeys"]["exit"],
+        "AREA_SKILL_KEY": profile["keys"]["area"],
+        "SINGLE_SKILL_KEY": profile["keys"]["single"],
+        "ATTACK_RANGE_PX": strategy["attack_range"],
+        "ATTACK_RELEASE_PX": strategy["release_range"],
+        "TURN_MIN_PX": strategy["turn_min"],
+        "ELITE_CONFIRM_FRAMES": strategy["confirm_frames"],
+        "ELITE_CONF_THRESHOLD": strategy["confidence"],
+        "ELITE_LOST_SECONDS": strategy["lost_seconds"],
+        "REPOSITION_DELAY": strategy["reposition_delay"],
+        "SAVE_ELITE_SAMPLES": profile["save_samples"],
+        "SAFETY": dict(safety),
+        "ROUTE": copy.deepcopy(active_route(profile)),
+        "BUFF_SKILLS": [
+            {
+                "name": s["name"], "key": s["key"], "duration": s["duration"],
+                "cooldown": s["cooldown"], "lead": s["lead"], "cast_delay": 0.8, "elite_only": s["when"] == ELITE,
+                # 圖示有問題就改用秒數倒數，不讓整個核心無法啟動
+                "icon": "" if icon_problem(s["icon"]) else s["icon"],
+            }
+            for s in skills
+        ],
+        "ELITE_BUFF_KEYS": tuple(s["key"] for s in skills if s["when"] != KEEP),
+    })
+    return cfg

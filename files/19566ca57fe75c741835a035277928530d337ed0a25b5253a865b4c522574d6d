@@ -1,0 +1,55 @@
+# -*- coding: utf-8 -*-
+"""NN小助手客戶版：雙擊「啟動NN小助手.bat」開啟。"""
+
+import ctypes
+import logging
+import os
+import sys
+
+import nn_core as core
+import nn_profile as profiles
+
+from PySide6.QtWidgets import QApplication
+
+import nn_client
+import nn_update
+import nn_widgets
+
+
+def main():
+    # 讓工作列顯示 NN小助手 的圖示，而不是 Python
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NN.Assistant")
+    content = profiles.load_content()      # 內容有問題就直接結束，啟動器會退回上一版
+    user = profiles.load_user()
+    if not profiles.maps_for(content, user["mode"]):
+        user["mode"] = profiles.ATTACK     # 更新後已經沒有可以撿物的地圖
+    maps, chosen = profiles.client_maps(content, user)
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(nn_client.APP)
+    app.setStyle("Fusion")
+    app.setStyleSheet(nn_widgets.STYLE)
+    engine = core.Engine(
+        maps[0], maps, profiles.client_settings(content, user), chosen
+    )
+    engine.locked = bool(profiles.user_problem(content, user))
+
+    def crashed(kind, value, trace):
+        """介面出錯時先讓角色停下來，再留下紀錄。"""
+        engine.release_all()
+        core.log.error("介面發生錯誤：%s", value, exc_info=(kind, value, trace))
+
+    sys.excepthook = crashed
+    window = nn_client.ClientWindow(engine, content, user)
+    window.show()
+    engine.launch()                        # 先載入模型並待命，不會開始動作
+    nn_update.mark_ok()
+    app.exec()
+
+    code = nn_update.restart_code() if window.exit_code is None else window.exit_code
+    logging.shutdown()
+    os._exit(code)                         # 核心若卡住也不會留在背景
+
+
+if __name__ == "__main__":
+    main()

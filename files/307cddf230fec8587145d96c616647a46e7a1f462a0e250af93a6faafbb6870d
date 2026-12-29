@@ -1,0 +1,463 @@
+# -*- coding: utf-8 -*-
+"""NN小助手的外觀：配色、樣式表與自繪元件。"""
+
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QAbstractButton, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+    QVBoxLayout, QWidget,
+)
+
+BG, SIDE, CARD, RAISED, LINE = "#0F1722", "#0B121B", "#172231", "#1F2D40", "#26374D"
+TEXT, MUTED, FAINT = "#E8EEF6", "#93A4B8", "#5D7087"
+BLUE, GREEN, AMBER, RED = "#3D8BFD", "#35C27E", "#F2B33D", "#F0565B"
+FONT = "Microsoft JhengHei UI"
+
+STYLE = f"""
+* {{ font-family: "{FONT}"; font-size: 14px; color: {TEXT}; }}
+QMainWindow, QDialog, QMessageBox, QWidget#page, QStackedWidget {{ background: {BG}; }}
+QWidget#side {{ background: {SIDE}; border-right: 1px solid {LINE}; }}
+QWidget#top {{ background: {BG}; border-bottom: 1px solid {LINE}; }}
+QLabel {{ background: transparent; }}
+QLabel[role="title"] {{ font-size: 22px; font-weight: 700; }}
+QLabel[role="heading"] {{ font-size: 15px; font-weight: 700; }}
+QLabel[role="big"] {{ font-size: 20px; font-weight: 700; }}
+QLabel[role="muted"] {{ color: {MUTED}; }}
+QLabel[role="small"] {{ color: {MUTED}; font-size: 13px; }}
+QFrame[role="card"] {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; }}
+QFrame[role="line"] {{ background: {LINE}; border: none; max-height: 1px; }}
+QPushButton {{
+    background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px;
+    padding: 7px 14px; min-height: 20px;
+}}
+QPushButton:hover {{ background: #28394F; border-color: #35506F; }}
+QPushButton:pressed {{ background: #1A2636; }}
+QPushButton:disabled {{ color: {FAINT}; background: {CARD}; }}
+QPushButton:focus {{ border-color: {BLUE}; }}
+QPushButton[role="primary"] {{ background: #2471E6; border-color: #2471E6; font-weight: 700; }}
+QPushButton[role="primary"]:hover {{ background: {BLUE}; }}
+QPushButton[role="primary"]:disabled {{ background: #1C3355; border-color: #1C3355; color: {FAINT}; }}
+QPushButton[role="danger"] {{ background: #C93A40; border-color: #C93A40; font-weight: 700; }}
+QPushButton[role="danger"]:hover {{ background: #DE4A50; }}
+QPushButton[role="danger"]:disabled {{ background: #3A2329; border-color: #3A2329; color: #8E7478; }}
+QPushButton[role="nav"] {{
+    background: transparent; border: none; border-radius: 8px; text-align: left;
+    padding: 10px 14px; color: {MUTED};
+}}
+QPushButton[role="nav"]:hover {{ background: {CARD}; color: {TEXT}; }}
+QPushButton[role="nav"]:checked {{ background: #18365F; color: {TEXT}; font-weight: 700; }}
+QPushButton[role="tab"] {{ padding: 4px 10px; border-radius: 6px; color: {MUTED}; background: transparent; border-color: transparent; }}
+QPushButton[role="tab"]:hover {{ color: {TEXT}; }}
+QPushButton[role="tab"]:checked {{ background: #18365F; color: {TEXT}; }}
+QPushButton[role="mini"] {{ padding: 3px 9px; font-size: 13px; }}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
+    background: {BG}; border: 1px solid {LINE}; border-radius: 7px;
+    padding: 5px 8px; min-height: 22px; selection-background-color: #2471E6;
+}}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {BLUE}; }}
+QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {{ width: 0; border: none; }}
+QComboBox:disabled {{ color: #52647A; border-color: #1C2938; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {LINE}; selection-background-color: #18365F; outline: none; }}
+QListWidget, QTableWidget {{ background: {BG}; border: 1px solid {LINE}; border-radius: 8px; outline: none; gridline-color: {LINE}; }}
+QListWidget::item {{ padding: 9px 10px; border-bottom: 1px solid {CARD}; }}
+QListWidget::item:selected {{ background: #18365F; color: {TEXT}; }}
+QTableWidget::item {{ padding: 4px; }}
+QTableWidget::item:selected {{ background: transparent; }}
+QHeaderView::section {{ background: {CARD}; color: {MUTED}; border: none; border-bottom: 1px solid {LINE}; padding: 8px 6px; font-size: 13px; }}
+QTableCornerButton::section {{ background: {CARD}; border: none; }}
+QScrollArea, QScrollArea > QWidget > QWidget#body {{ background: {BG}; border: none; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+QScrollBar::handle {{ background: #30455F; border-radius: 3px; min-height: 30px; min-width: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; border: none; width: 0; height: 0; }}
+QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {LINE}; padding: 5px; }}
+"""
+
+
+# ---------- 小工具 ----------
+def label(text="", role=None, color=None, wrap=False):
+    out = QLabel(text)
+    out.setTextFormat(Qt.PlainText)
+    if role:
+        out.setProperty("role", role)
+    if color:
+        out.setStyleSheet(f"color: {color};")
+    out.setWordWrap(wrap)
+    return out
+
+
+def button(text, slot=None, role=None, tip="", keyboard=True):
+    out = QPushButton(text)
+    if role:
+        out.setProperty("role", role)
+    if slot:
+        out.clicked.connect(lambda *_: slot())
+    if tip:
+        out.setToolTip(tip)
+    if not keyboard:
+        out.setFocusPolicy(Qt.NoFocus)     # 避免遊戲用的空白鍵誤觸
+    out.setCursor(Qt.PointingHandCursor)
+    return out
+
+
+def set_color(widget, color):
+    style = f"color: {color};"
+    if widget.styleSheet() != style:
+        widget.setStyleSheet(style)
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def ago(moment):
+    if not moment:
+        return "尚無資料"
+    seconds = max(0, time.time() - moment)
+    if seconds < 2:
+        return "剛剛"
+    if seconds < 60:
+        return f"{seconds:.0f} 秒前"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} 分鐘前"
+    return time.strftime("%H:%M:%S", time.localtime(moment))
+
+
+class Card(QFrame):
+    def __init__(self, title="", hint=""):
+        super().__init__()
+        self.setProperty("role", "card")
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(18, 14, 18, 16)
+        self.box.setSpacing(10)
+        self.head = QHBoxLayout()
+        self.head.setSpacing(8)
+        if title:
+            self.head.addWidget(label(title, "heading"))
+            self.head.addStretch()
+            self.box.addLayout(self.head)
+        if hint:
+            self.box.addWidget(label(hint, "small", wrap=True))
+
+
+class Pill(QLabel):
+    """狀態標籤：色點加文字，不只靠顏色區分。"""
+
+    def __init__(self, text="", color=MUTED):
+        super().__init__(text)
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.key = None
+        self.show_state(text, color)
+
+    def show_state(self, text, color):
+        if self.key == (text, color):
+            return
+        self.key = text, color
+        c = QColor(color)
+        self.setText(f"●  {text}")
+        self.setStyleSheet(
+            f"color: {color}; background: rgba({c.red()},{c.green()},{c.blue()},36);"
+            "border-radius: 13px; padding: 4px 12px; font-weight: 700;"
+        )
+
+
+class Switch(QAbstractButton):
+    def __init__(self, on=False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(on)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(42, 24)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on = self.isChecked()
+        p.setBrush(QColor("#2471E6" if on else "#33475F"))
+        p.setPen(QPen(QColor(TEXT), 1.5) if self.hasFocus() else Qt.NoPen)
+        p.setOpacity(1 if self.isEnabled() else 0.4)
+        p.drawRoundedRect(QRectF(1, 1, 40, 22), 11, 11)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(30 if on else 12, 12), 8, 8)
+
+
+class Check(QAbstractButton):
+    """勾選框。"""
+
+    def __init__(self, on=False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(on)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(28, 28)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on = self.isChecked()
+        p.setOpacity(1 if self.isEnabled() else 0.4)
+        p.setBrush(QColor("#2471E6" if on else BG))
+        p.setPen(QPen(QColor(TEXT if self.hasFocus() else "#2471E6" if on else "#5B7088"), 1.5))
+        p.drawRoundedRect(QRectF(3, 3, 22, 22), 5, 5)
+        if on:
+            p.setPen(QPen(QColor("#FFFFFF"), 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPolyline([QPointF(8.5, 14.5), QPointF(12.5, 18.5), QPointF(19.5, 10)])
+
+
+class Logo(QWidget):
+    """品牌標誌：兩個相連的 N。"""
+
+    def __init__(self, size=36):
+        super().__init__()
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        paint_logo(p, self.width())
+
+
+def paint_logo(p, size):
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#2471E6"))
+    p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.25, size * 0.25)
+    pen = QPen(QColor("#FFFFFF"), size * 0.085)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    points = ((.2, .7), (.2, .3), (.5, .7), (.5, .3), (.8, .7), (.8, .3))
+    p.drawPolyline(QPolygonF([QPointF(x * size, y * size) for x, y in points]))
+
+
+def font(size, bold=False):
+    out = QFont(FONT)
+    out.setPixelSize(size)
+    out.setBold(bold)
+    return out
+
+
+def app_icon():
+    picture = QPixmap(128, 128)
+    picture.fill(Qt.transparent)
+    painter = QPainter(picture)
+    paint_logo(painter, 128)
+    painter.end()
+    return QIcon(picture)
+
+
+# ---------- 選單 ----------
+class Combo(QComboBox):
+    """有箭頭的下拉選單；捲動頁面時不會意外改到選項。"""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(MUTED), 1.8))
+        x, y = self.width() - 16, self.height() / 2
+        p.drawPolyline(QPolygonF([
+            QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)
+        ]))
+
+
+# ---------- 路線 ----------
+class RouteStrip(QWidget):
+    """站點時間軸：已完成打勾、目前放大、尚未執行空心。"""
+
+    picked = Signal(int)
+
+    def __init__(self, pickable=False):
+        super().__init__()
+        self.names, self.current, self.note, self.live = (), 0, "", True
+        self.pickable = pickable
+        self.setMinimumHeight(92)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        if pickable:
+            self.setCursor(Qt.PointingHandCursor)
+
+    def show_route(self, names, current, note="", live=True):
+        new = tuple(names), current, note, live
+        if new != (self.names, self.current, self.note, self.live):
+            self.names, self.current, self.note, self.live = new
+            self.update()
+
+    def spots(self):
+        count = len(self.names)
+        step = self.width() / max(1, count)
+        return [(i + 0.5) * step for i in range(count)], step
+
+    def mousePressEvent(self, event):
+        if self.pickable and self.names:
+            _, step = self.spots()
+            self.picked.emit(min(len(self.names) - 1, int(event.position().x() / step)))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        xs, step = self.spots()
+        y = 26
+
+        for i in range(len(xs) - 1):
+            done = self.live and i < self.current
+            p.setPen(QPen(QColor(GREEN if done else LINE), 3))
+            p.drawLine(QPointF(xs[i] + 17, y), QPointF(xs[i + 1] - 17, y))
+
+        for i, x in enumerate(xs):
+            now = i == self.current and (self.live or self.pickable)
+            done = self.live and i < self.current
+            center = QPointF(x, y)
+
+            if now:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(61, 139, 253, 60))
+                p.drawEllipse(center, 19, 19)
+                p.setBrush(QColor("#2471E6"))
+                p.drawEllipse(center, 13, 13)
+            elif done:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(GREEN))
+                p.drawEllipse(center, 11, 11)
+            else:
+                p.setPen(QPen(QColor(FAINT), 2))
+                p.setBrush(QColor(CARD))
+                p.drawEllipse(center, 11, 11)
+
+            p.setFont(font(12, True))
+            if done:
+                pen = QPen(QColor(BG), 2.2)
+                pen.setCapStyle(Qt.RoundCap)
+                p.setPen(pen)
+                p.drawPolyline(QPolygonF([
+                    QPointF(x - 4.5, y), QPointF(x - 1, y + 4), QPointF(x + 5, y - 4)
+                ]))
+            else:
+                p.setPen(QColor("#FFFFFF" if now else MUTED))
+                p.drawText(QRectF(x - 15, y - 15, 30, 30), Qt.AlignCenter, str(i + 1))
+
+            p.setFont(font(14, now))
+            p.setPen(QColor(TEXT if now else MUTED))
+            name = p.fontMetrics().elidedText(self.names[i], Qt.ElideRight, int(step) - 4)
+            p.drawText(QRectF(x - step / 2, 48, step, 20), Qt.AlignCenter, name)
+
+            if now and self.note:
+                p.setFont(font(12))
+                p.setPen(QColor(BLUE))
+                p.drawText(QRectF(x - 70, 69, 140, 18), Qt.AlignCenter, self.note)
+
+
+# ---------- 技能 ----------
+SKILL_STATES = {
+    "active": ("生效中", GREEN), "timer": ("倒數中", GREEN), "casting": ("補放中", BLUE),
+    "missing": ("畫面上找不到圖示", AMBER), "unknown": ("尚未確認", MUTED),
+    "elite": ("等菁英怪出現", MUTED), "cooldown": ("冷卻中", MUTED),
+}
+
+
+class SkillBar(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.skill = None
+        self.setFixedHeight(46)
+
+    def show_skill(self, skill):
+        self.skill = skill
+        self.update()
+
+    def paintEvent(self, _):
+        skill = self.skill
+        if skill is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        text, color = SKILL_STATES[skill.state]
+        width = self.width()
+
+        p.setFont(font(14, True))
+        p.setPen(QColor(TEXT))
+        p.drawText(QRectF(0, 2, width, 22), Qt.AlignLeft | Qt.AlignVCenter, skill.name)
+        x = p.fontMetrics().horizontalAdvance(skill.name) + 10
+        p.setFont(font(12))
+        w = p.fontMetrics().horizontalAdvance(skill.key.upper()) + 12
+        p.setPen(QPen(QColor(LINE), 1))
+        p.setBrush(QColor(RAISED))
+        p.drawRoundedRect(QRectF(x, 4, w, 18), 4, 4)
+        p.setPen(QColor(MUTED))
+        p.drawText(QRectF(x, 4, w, 18), Qt.AlignCenter, skill.key.upper())
+
+        if skill.remain is not None and skill.state != "casting":
+            text = f"{text}　剩 {skill.remain:.0f} 秒"
+        elif skill.state == "active":
+            text = "生效中　剩餘時間待下次施放後計算"
+        p.setFont(font(13))
+        p.setPen(QColor(color))
+        p.drawText(QRectF(0, 2, width, 22), Qt.AlignRight | Qt.AlignVCenter, text)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(BG))
+        p.drawRoundedRect(QRectF(0, 30, width, 7), 3.5, 3.5)
+        ratio = (skill.remain or 0) / max(1, skill.duration)
+        if skill.state == "active" and skill.remain is None:
+            ratio = 1
+            p.setOpacity(0.35)
+        if ratio > 0:
+            p.setBrush(QColor(AMBER if skill.remain is not None and ratio < 0.1 else color))
+            p.drawRoundedRect(QRectF(0, 30, max(7, width * min(1, ratio)), 7), 3.5, 3.5)
+
+
+# ---------- 戰鬥距離圖 ----------
+class RangeMap(QWidget):
+    """以玩家為中心畫出轉身、攻擊與放開距離，並標示目前目標的位置。"""
+
+    def __init__(self):
+        super().__init__()
+        self.values, self.dx = (30, 150, 200), None
+        self.setFixedHeight(150)
+
+    def show_values(self, turn, attack, release, dx=None):
+        self.values, self.dx = (turn, attack, release), dx
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        turn, attack, release = self.values
+        mid, y = self.width() / 2, 62
+        scale = (mid - 70) / max(1, release * 1.35)
+
+        for value, color in ((release, "#1D3350"), (attack, "#214D3B"), (turn, "#33475F")):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawRoundedRect(QRectF(mid - value * scale, y - 26, value * scale * 2, 52), 8, 8)
+
+        p.setBrush(QColor(GREEN))
+        p.drawEllipse(QPointF(mid, y), 9, 9)
+        p.setFont(font(13, True))
+        p.setPen(QColor(TEXT))
+        p.drawText(QRectF(mid - 60, y - 54, 120, 22), Qt.AlignCenter, "玩家")
+
+        p.setFont(font(13))
+        rows = ((attack, GREEN, f"攻擊 {attack} px", 96), (release, BLUE, f"放開 {release} px", 118))
+        for value, color, text, top in rows:
+            p.setPen(QPen(QColor(color), 1.5))
+            for side in (-1, 1):
+                x = mid + side * value * scale
+                p.drawLine(QPointF(x, y - 30), QPointF(x, top))
+            p.drawText(QRectF(mid + value * scale + 6, top - 16, 140, 20), Qt.AlignLeft, text)
+
+        if self.dx is not None:
+            x = min(max(mid + self.dx * scale, 12), self.width() - 12)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(RED))
+            p.drawEllipse(QPointF(x, y), 8, 8)
+            p.setPen(QColor(RED))
+            p.drawText(QRectF(x - 60, y - 54, 120, 22), Qt.AlignCenter, f"目標 {abs(self.dx):.0f} px")

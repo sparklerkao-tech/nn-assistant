@@ -1,0 +1,1384 @@
+# -*- coding: utf-8 -*-
+"""NN小助手的執行核心：跑圖、偵測與戰鬥，全部在背景執行緒進行。
+
+介面只透過 Engine 溝通，兩邊不共用可變資料：
+    介面 → 核心：start / pause / stop / release_all / apply / request
+    核心 → 介面：status（不可變的 Status 快照）、events（事件佇列）、results（指令結果佇列）
+"""
+
+import ctypes
+import logging
+import logging.handlers
+import os
+import queue
+import sys
+import threading
+import time
+from collections import namedtuple
+from ctypes import wintypes
+from dataclasses import dataclass, replace
+
+# 用 pythonw 執行時沒有終端機，補上輸出避免 YOLO 印訊息時出錯
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+import nn_profile as profiles  # noqa: E402
+import qa_dual as dual  # noqa: E402
+
+qa = dual.qa
+log = qa.log
+LOG_FILE = dual.LOG_DIR / "nn_assistant.log"
+
+# ---------- 給介面看的資料 ----------
+# 執行階段
+STOPPED, LOADING, READY, RUNNING, WAITING, PAUSED, ELITE, HUMAN, ERROR, STOPPING = (
+    "stopped", "loading", "ready", "running", "waiting",
+    "paused", "elite", "human", "error", "stopping",
+)
+# 菁英目標階段
+SEARCH, APPROACH, POSITION, ATTACK, LOST = (
+    "搜尋中", "接近中", "定位中", "攻擊中", "目標消失確認",
+)
+
+Event = namedtuple("Event", "time level category text")
+Skill = namedtuple("Skill", "name key state remain duration")
+Check = namedtuple("Check", "id state detail")
+
+
+@dataclass(frozen=True)
+class Status:
+    phase: str = STOPPED
+    detail: str = ""
+    action: str = ""
+    next_action: str = ""
+    route: tuple = ()
+    station: int = 0
+    lap: int = 1
+    dwell_left: float = 0.0
+    held: tuple = ()
+    run_seconds: float = 0.0
+    last_fix: float = 0.0                  # 最近一次讀到小地圖位置的時間（time.time）
+    map_x: float = None
+    home_x: float = None
+    facing: int = 0
+    player_conf: float = None
+    elite_found: bool = False
+    elite_suspect: bool = False
+    elite_conf: float = None
+    elite_dx: float = None
+    elite_stage: str = SEARCH
+    skills: tuple = ()
+    using: str = ""
+    link: str = ""
+    map_name: str = ""                     # 客戶版：畫面上辨識到的地圖
+    picked: int = 0                        # 撿物：這次確認撿到的數量
+
+
+# ---------- 事件 ----------
+PREFIXES = {
+    "[定位]": "跑圖", "[狀態1]": "跑圖", "[狀態2]": "戰鬥", "[輔助]": "技能",
+    "[連動]": "技能", "[連線]": "系統", "[視窗]": "系統", "[偵測]": "偵測",
+    "[存圖]": "偵測", "[安全]": "系統", "[計分]": "撿物",
+}
+
+
+class EventHandler(logging.Handler):
+    """把核心的紀錄轉成介面看得懂的事件。"""
+
+    def __init__(self, target):
+        super().__init__()
+        self.target = target
+
+    def emit(self, record):
+        text = record.getMessage()
+        category = "系統"
+
+        for prefix, name in PREFIXES.items():
+            if text.startswith(prefix):
+                category, text = name, text[len(prefix):].strip()
+                break
+        else:
+            if "菁英" in text:
+                category = "戰鬥"
+            if text.startswith("====="):
+                return                     # 狀態切換已經顯示在畫面上
+
+        level = (
+            "error" if record.levelno >= logging.ERROR
+            else "warning" if record.levelno >= logging.WARNING else "info"
+        )
+        self.target.put(Event(record.created, level, category, text))
+
+
+# ---------- 地圖辨識（客戶版） ----------
+class MapGuard:
+    """開始前確認地圖、執行中離開地圖就暫停；打怪與撿物共用。
+
+    使用的類別要提供 glance（擷取一次畫面）、use_map（換成那張地圖）與 auto_pause。
+    """
+
+    MAP_WAIT = 3.0                         # 開始後最多花幾秒辨識地圖
+    MAP_CHECK_GAP = 2.0
+
+    def reset_map(self):
+        self.current_map, self.map_mask = "", None
+        self.seen_map = ""
+        self.need_map = False
+        self.next_map_check = 0.0
+        self.map_changes = 0
+
+    def read_map(self, trust=False):
+        """辨識目前的地圖，回傳 (設定, 名稱圖樣)；不在支援的地圖時設定為 None。
+
+        trust：畫面上讀不到地圖名稱時，相信客戶自己選的地圖。
+        """
+        library = self.engine.library
+        title = self.minimap.map_title(self.vision.last)
+        if title is None:
+            return library[0] if trust and self.engine.chosen and library else (None, None)
+
+        book = dual.MapBook
+        best = max(library, key=lambda item: book.similar(title[0], item[1]), default=None)
+        if best is None or book.similar(title[0], best[1]) < book.SIMILAR:
+            return None, title[0]
+        return best
+
+    def find_map(self):
+        """開始時先確認地圖再動作；連續兩次結果相同才算數。"""
+        deadline, last = time.monotonic() + self.MAP_WAIT, None
+
+        while time.monotonic() < deadline:
+            self.glance()
+            profile, mask = self.read_map(trust=True)
+            if profile is not None and profile is last:
+                self.use_map(profile)
+                self.current_map, self.map_mask = profile["name"], mask
+                self.need_map, self.map_changes = False, 0
+                self.next_map_check = time.monotonic() + self.MAP_CHECK_GAP
+                return
+            last = profile
+            self.wait(0.1)
+
+        library = self.engine.library
+        self.auto_pause(
+            f"目前的地圖不是「{library[0][0]['name']}」" if self.engine.chosen and library
+            else "這裡不是支援的地圖"
+        )
+
+    def check_map(self):
+        """執行中換了地圖就暫停，避免拿別張地圖的路線亂走。"""
+        now = time.monotonic()
+        if self.map_mask is None or self.need_map or now < self.next_map_check:
+            return
+        self.next_map_check = now + self.MAP_CHECK_GAP
+        title = self.minimap.map_title(self.vision.last)
+        if title is None:
+            return
+
+        if dual.MapBook.similar(title[0], self.map_mask) >= 0.6:
+            self.map_changes = 0
+            return
+        # 滑鼠停在地圖名稱上也會對不起來，所以要持續一段時間才算
+        self.map_changes += 1
+        if self.map_changes >= 5:
+            self.auto_pause("已離開原本的地圖")
+
+
+# ---------- 執行核心 ----------
+class Buffs(qa.BuffManager):
+    """多了冷卻時間，以及「只在菁英怪出現時」施放、平常不補放的技能。"""
+
+    def __init__(self, cfg, vision):
+        super().__init__(cfg)
+        self.icons = dual.WindowBuffIcons(cfg, vision)
+
+    def cooldown_left(self, index):
+        """距離可以再次施放還有幾秒；只計算程式自己施放過的。"""
+        ready = self.cast_at[index] + self.skills[index]["cooldown"]
+        return max(0.0, ready - time.monotonic())
+
+    def next_due(self):
+        for i, skill in enumerate(self.skills):
+            if skill["elite_only"]:
+                self.next_try[i] = float("inf")
+            elif self.cooldown_left(i):
+                self.next_try[i] = max(
+                    self.next_try[i], self.cast_at[i] + skill["cooldown"]
+                )
+        return super().next_due()
+
+
+class NNRunner(MapGuard, dual.AttackerRunner):
+    """沿用原本的打怪流程，加上自訂路線、安全機制與狀態回報。"""
+
+    PUBLISH_GAP = 0.1
+    IDLE_DETECT_GAP = 0.6
+    def __init__(self, engine, cfg, settings, node):
+        self.engine = engine
+        self.action, self.next_text, self.using = "待命", "", ""
+        self.stage = SEARCH
+        self.lap = 1
+        self.dwell_until = 0.0
+        self.lost_since = None
+        self.after_elite = False
+        self.elite_waiting = set()         # 菁英怪出現時還在冷卻的技能，好了再放
+        self.started = False
+        self.focus_seen = False
+        self.human_reason = self.pause_reason = ""
+        self.missing = {"player": [None, 0], "map": [None, 0]}
+        self.run_seconds = 0.0
+        self.last_tick = time.monotonic()
+        self.last_fix = 0.0
+        self.last_publish = self.last_idle = 0.0
+        self.reset_map()
+        self.objects = []
+        self.idle_scores = {}
+        super().__init__(cfg, settings, node)
+        self.buffs = Buffs(cfg, self.vision)
+        self.route = cfg["ROUTE"]
+
+    # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
+    def toggle_pause(self):
+        if self.pause_event.is_set() and self.engine.locked:
+            log.warning("[安全] 還沒設定技能按鍵，不能開始")
+            return
+        if self.pause_event.is_set():
+            self.human_reason = self.pause_reason = ""
+            self.focus_seen = False
+            self.missing = {"player": [None, 0], "map": [None, 0]}
+            self.started = True
+            self.need_map = self.engine.library is not None
+            # 已經有起點就接續原本的路線；要換起點由介面的「重設起點」處理
+            self.paused_by_popup = self.home_x is not None
+        super().toggle_pause()
+
+    def start_running(self):
+        if self.pause_event.is_set():
+            self.toggle_pause()
+
+    def pause(self):
+        if not self.pause_event.is_set():
+            self.toggle_pause()
+
+    # ----- 安全機制 -----
+    def auto_pause(self, reason):
+        """自動暫停；只有使用者按「開始」或熱鍵才會繼續。"""
+        self.pause_reason = reason
+        self.paused_by_popup = True        # 保留原點，恢復後接續原本的路線
+        self.pause_event.set()
+        self.release_all()
+        log.warning("[安全] %s，已自動暫停", reason)
+        raise qa.ActionInterrupted
+
+    def guard(self, name, ok, enabled, limit, reason):
+        """連續 limit 秒都不正常才暫停；至少要看過 5 次，避免久沒更新時誤判。"""
+        if ok or not enabled:
+            self.missing[name] = [None, 0]
+            return
+
+        since, count = self.missing[name]
+        since = since or time.monotonic()
+        self.missing[name] = [since, count + 1]
+
+        if count + 1 >= 5 and time.monotonic() - since >= limit:
+            self.auto_pause(reason)
+
+    def hold_for_human(self, frame, reason):
+        self.human_reason = reason
+        self.action, self.using = "等待人工處理", ""
+        self.next_text = "處理完後按「繼續」"
+        self.publish(force=True)
+        super().hold_for_human(frame, reason)
+
+    def wait_for_game(self):
+        """遊戲不在最前面時放開按鍵；依設定原地等待，或直接暫停。"""
+        if self.vision.game_ready():
+            self.focus_seen = True
+            return
+        if self.stop_event.is_set() or self.pause_event.is_set():
+            return
+
+        if self.cfg["SAFETY"]["blur_pause"] and self.focus_seen:
+            self.auto_pause("遊戲視窗失去焦點")
+
+        self.release_all()
+        self.waiting = True
+        self.using = ""
+        log.info("[視窗] 遊戲不在最前面，先放開按鍵等待")
+
+        try:
+            while not self.vision.game_ready():
+                if self.stop_event.is_set() or self.pause_event.is_set():
+                    break
+                frame = self.vision.grab()
+                visible, score = self.vision.popup_visible(frame)
+                if visible:
+                    self.interrupt_for_popup(frame, score)
+                self.publish()
+                time.sleep(0.2)
+            else:
+                log.info("[視窗] 遊戲回到最前面，繼續")
+                time.sleep(0.3)            # 等畫面切換完成
+        finally:
+            self.waiting = False
+        raise qa.ActionInterrupted
+
+    # ----- 觀察 -----
+    def check_interrupt(self):
+        super().check_interrupt()
+        self.publish()
+
+    def look(self):
+        self.objects = objects = super().look()
+        safety = self.cfg["SAFETY"]
+
+        if self.map_x is not None:
+            self.last_fix = time.time()
+
+        self.guard(
+            "map", self.map_x is not None, safety["map_pause"],
+            safety["map_seconds"], "小地圖連續讀取失敗",
+        )
+        self.guard(
+            "player", self.find_player(objects) is not None,
+            safety["player_pause"] and self.detector.model is not None,
+            safety["player_seconds"], "持續偵測不到玩家",
+        )
+        self.check_map()
+        self.publish()
+        return objects
+
+    glance = look
+
+    def use_map(self, profile):
+        if profile["name"] != self.current_map:
+            self.apply(profile)
+            self.rehome_event.set()
+            log.info("[定位] 地圖：%s", profile["name"])
+
+    def current(self):
+        return self.route["stations"][self.station]
+
+    def update_elite(self, objects):
+        """目標消失改用秒數確認，並遵守站點的「允許偵測菁英目標」。"""
+        if not self.elite_active and not self.current()["elite"]:
+            return False
+
+        if self.has_elite(objects):
+            self.lost_since = None
+            if not self.elite_active:
+                self.elite_active = self.confirm_elite()
+        elif self.elite_active:
+            now = time.monotonic()
+            self.lost_since = self.lost_since or now
+            self.stage = LOST
+            if now - self.lost_since >= self.cfg["ELITE_LOST_SECONDS"]:
+                log.info("菁英目標消失，返回路線")
+                self.elite_active = False
+                self.lost_since = None
+
+        if not self.elite_active:
+            self.stage = SEARCH
+        return self.elite_active
+
+    # ----- 戰鬥 -----
+    def handle_elite(self, objects):
+        self.set_state(qa.State.ELITE_COMBAT)
+        dx = self.elite_dx(objects)
+
+        if dx is None:
+            self.action = "確認目標位置"
+            self.wait(0.03)
+            return
+
+        toward = self.cfg["KEY_RIGHT"] if dx > 0 else self.cfg["KEY_LEFT"]
+        side = "右" if dx > 0 else "左"
+        self.next_text = "目標消失後回到路線"
+
+        if abs(dx) >= self.cfg["ATTACK_RANGE_PX"]:
+            if self.stage != APPROACH:
+                log.info("[狀態2] 接近目標：距離 %.0f px，往%s", abs(dx), side)
+            self.stage, self.action = APPROACH, f"往{side}接近目標"
+            self.next_text = "進入攻擊距離後開始攻擊"
+            self.move(toward, self.cfg["ELITE_MOVE_STEP"])
+            return
+
+        if self.need_turn(dx):
+            self.stage, self.action = POSITION, f"轉向{side}側"
+            self.tap(toward)
+
+        log.info("[狀態2] 持續攻擊：距離 %.0f px", abs(dx))
+        self.stage, self.action = ATTACK, "持續攻擊目標"
+        self.using = "單體技能"
+        try:
+            self.hold_single_skill()
+        finally:
+            self.using = ""
+
+    def handle_buff(self, index):
+        name = self.buffs.skills[index]["name"]
+        self.action, self.using = f"施放 {name}", name
+        self.next_text = "攻擊目標" if self.elite_active else f"前往 {self.current()['name']}"
+        try:
+            super().handle_buff(index)
+        finally:
+            self.using = ""
+
+    def buff_for_elite(self):
+        """菁英怪出現時施放指定的技能；還在冷卻的先記下來。"""
+        self.elite_buffed = True
+        self.elite_waiting = set()
+        casted = False
+
+        for i, skill in enumerate(self.buffs.skills):
+            if skill["key"] not in self.cfg["ELITE_BUFF_KEYS"]:
+                continue
+            if self.buffs.cooldown_left(i):
+                self.elite_waiting.add(i)
+            elif time.monotonic() - self.buffs.cast_at[i] >= self.cfg["ELITE_BUFF_GAP"]:
+                log.info("[狀態2] 菁英怪出現，施放 %s", skill["name"])
+                self.handle_buff(i)
+                casted = True
+        return casted
+
+    def should_release(self):
+        return any(not self.buffs.cooldown_left(i) for i in self.elite_waiting)
+
+    def late_elite_buff(self):
+        """戰鬥中冷卻結束的技能補放一次。"""
+        for i in sorted(self.elite_waiting):
+            if not self.buffs.cooldown_left(i):
+                self.elite_waiting.discard(i)
+                self.handle_buff(i)
+                return True
+        return False
+
+    # ----- 路線 -----
+    def safe_station(self):
+        return next(
+            (i for i, s in enumerate(self.route["stations"]) if s["safe"]), 0
+        )
+
+    def update_home(self):
+        if self.rehome_event.is_set():
+            self.lap = 1
+        super().update_home()
+
+    def next_station(self):
+        stations = self.route["stations"]
+        self.station += 1
+
+        if self.station >= len(stations):
+            self.station = 0
+            self.lap += 1
+            # 終點和起點是同一個位置時，不在原地重複停留
+            if len(stations) > 2 and stations[0]["x"] == stations[-1]["x"]:
+                self.station = 1
+
+    def upcoming(self):
+        """下一站的名稱，只用來顯示。"""
+        keep = self.station, self.lap
+        self.next_station()
+        name = self.current()["name"]
+        self.station, self.lap = keep
+        return name
+
+    def go_to_station(self):
+        spot = self.current()
+        self.action = f"前往 {spot['name']}"
+        self.next_text = "範圍技能攻擊" if spot["area"] else "原地停留"
+
+        if self.route["mode"] == "absolute":
+            return self.move_to(spot["name"], spot["x"])
+
+        if self.home_x is None:            # 讀不到小地圖，改用計時移動
+            steps = round(spot["x"] / self.cfg["PATROL_STEP_MAP_PX"])
+            self.walk_blind(steps - self.blind_offset)
+            self.blind_offset = steps
+            return True
+
+        return self.move_to(spot["name"], self.home_x + spot["x"])
+
+    def rest(self, seconds):
+        """不攻擊、只停留；回傳被打斷時剩下的秒數。"""
+        deadline = time.monotonic() + seconds
+
+        while True:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                return 0
+            if self.buffs.next_due() is not None or self.help_due():
+                return remain
+            self.wait(min(remain, self.cfg["ELITE_CHECK_INTERVAL"]))
+            if self.update_elite(self.look()):
+                return max(0, deadline - time.monotonic())
+
+    def handle_normal(self):
+        self.set_state(qa.State.NORMAL_LOOP)
+
+        if not self.go_to_station():
+            return
+
+        spot = self.current()
+        wanted = {"left": -1, "right": 1}.get(spot["facing"], 0)
+        if wanted and self.facing != wanted:
+            self.move(
+                self.cfg["KEY_RIGHT"] if wanted > 0 else self.cfg["KEY_LEFT"],
+                self.cfg["MOVE_TAP_TIME"],
+            )
+
+        seconds = self.hold_left or qa.random.uniform(*spot["dwell"])
+        self.hold_left = 0
+        self.next_text = f"前往 {self.upcoming()}"
+
+        if seconds > 0:
+            self.dwell_until = time.monotonic() + seconds
+            try:
+                if spot["area"]:
+                    self.action, self.using = "範圍技能攻擊", "範圍技能"
+                    log.info("[狀態1] %s：範圍技能攻擊 %.0f 秒", spot["name"], seconds)
+                    self.hold_left = self.hold_area_skill(seconds)
+                    self.total_attacks += 1
+                else:
+                    self.action = "原地停留"
+                    log.info("[狀態1] %s：停留 %.0f 秒", spot["name"], seconds)
+                    self.hold_left = self.rest(seconds)
+            finally:
+                self.using, self.dwell_until = "", 0.0
+
+        if not self.hold_left:
+            self.next_station()
+
+        self.wait(self.cfg["ATTACK_END_DELAY"])
+
+    def step(self):
+        self.apply_pending()
+        if self.need_map:
+            self.action, self.next_text = "辨識地圖", ""
+            self.find_map()
+        objects = self.look()
+        self.update_home()
+
+        if self.update_elite(objects):
+            self.after_elite = True
+            self.hold_left = 0
+            if not self.elite_buffed and self.buff_for_elite():
+                return
+            if self.late_elite_buff():
+                return
+            self.handle_elite(objects)
+            return
+
+        if self.after_elite:
+            self.after_elite = self.elite_buffed = False
+            self.elite_waiting = set()
+            self.station = self.safe_station()
+            self.action = "戰鬥結束，重新定位"
+            self.next_text = f"返回 {self.current()['name']}"
+            self.wait(self.cfg["REPOSITION_DELAY"])
+            return
+
+        due = self.buffs.next_due()
+        if due is not None:
+            self.handle_buff(due)
+        elif self.help_due():
+            self.action = "幫隊友補技能"
+            self.give_help()
+        else:
+            self.handle_normal()
+
+    # ----- 套用設定 -----
+    def apply_pending(self):
+        """在兩個動作之間套用新設定，此時沒有按住任何按鍵。"""
+        profile = self.engine.take_profile()
+        if profile is not None:
+            self.apply(profile)
+
+    def apply(self, profile):
+        self.engine.profile = profile
+        old, cfg = dict(self.cfg), profiles.core_config(profile)
+        cfg = {**old, **cfg}
+        self.cfg.clear()
+        self.cfg.update(cfg)               # 偵測器等元件共用同一個 dict
+        self.vision.window.title = profile["window_title"]
+        self.vision.next_refresh = 0.0
+
+        if self.engine.take_reload() or cfg["BUFF_SKILLS"] != old["BUFF_SKILLS"]:
+            self.buffs = Buffs(self.cfg, self.vision)
+            self.elite_waiting = set()
+            self.idle_scores = {}
+
+        if cfg["ROUTE"] != old["ROUTE"]:
+            self.route = cfg["ROUTE"]
+            self.station, self.hold_left, self.lap = 0, 0, 1
+
+        samples = self.detector.samples
+        if cfg["SAVE_ELITE_SAMPLES"] != old["SAVE_ELITE_SAMPLES"]:
+            self.detector.samples = qa.SampleSaver(self.cfg)
+        else:
+            samples.cfg = self.cfg
+
+        hotkeys = "HOTKEY_PAUSE", "HOTKEY_EXIT"
+        if any(cfg[k] != old[k] for k in hotkeys):
+            qa.keyboard.unhook_all_hotkeys()
+            qa.keyboard.add_hotkey(cfg["HOTKEY_PAUSE"], self.toggle_pause)
+            qa.keyboard.add_hotkey(cfg["HOTKEY_EXIT"], self.request_stop)
+
+        log.info("已套用新的設定")
+
+    # ----- 待命 -----
+    def on_idle(self):
+        """暫停期間：更新預覽、處理介面的測試要求。除了「試按鍵」不會送出按鍵。"""
+        self.apply_pending()
+
+        if self.engine.take_start():
+            self.start_running()
+            return
+
+        try:
+            job = self.engine.jobs.get_nowait()
+        except queue.Empty:
+            job = None
+
+        if job is not None:
+            kind, args = job
+            try:
+                result = getattr(self, f"job_{kind}")(*args)
+            except qa.pydirectinput.FailSafeException:
+                raise
+            except Exception as exc:
+                log.exception("測試失敗：%s", exc)
+                result = exc
+            self.engine.results.put((kind, args, result))
+
+        if time.monotonic() - self.last_idle >= self.IDLE_DETECT_GAP:
+            self.last_idle = time.monotonic()
+            self.observe()
+
+        self.publish()
+        time.sleep(0.05)
+
+    def observe(self):
+        """待命時只看不動；沒有遊戲視窗時不擷取，避免顯示桌面內容。"""
+        frame = self.vision.grab()
+
+        if self.vision.rect is None:
+            self.objects, self.map_x, self.seen_map = [], None, ""
+            return
+
+        samples, self.detector.samples = self.detector.samples, _NoSamples
+        try:
+            self.objects = self.detector.detect_objects(frame)
+        finally:
+            self.detector.samples = samples
+
+        self.map_x = self.minimap.player_x(frame)
+        if self.map_x is not None:
+            self.last_fix = time.time()
+
+        if self.buffs.icons.icons:
+            self.idle_scores = self.buffs.icons.scores(frame)
+
+        if self.engine.library is not None:
+            profile, _ = self.read_map()
+            self.seen_map = profile["name"] if profile else ""
+
+    # ----- 介面要求的測試 -----
+    def job_record_map(self):
+        """讀出小地圖上的地圖名稱圖樣，存進地圖設定。"""
+        self.observe()
+        title = self.minimap.map_title(self.vision.last) if self.vision.rect else None
+        if title is None:
+            return "warn", "讀不到地圖名稱，請開啟遊戲、展開小地圖，並讓左上角不要被擋住", None
+        rows = ["".join("#" if v else "." for v in row) for row in title[0]]
+        return "ok", "已記錄目前的地圖", rows
+
+    def job_test_icon(self, name, path):
+        problem = profiles.icon_problem(path)
+        if problem:
+            return "fail", problem
+
+        frame = self.vision.grab()
+        if self.vision.rect is None:
+            return "warn", "找不到遊戲視窗，請先開啟遊戲"
+
+        cfg = {**self.cfg, "BUFF_SKILLS": [{"name": name, "icon": path}]}
+        score = dual.WindowBuffIcons(cfg, self.vision).scores(frame)[name]
+        if score >= cfg["BUFF_ICON_THRESHOLD"]:
+            return "ok", f"畫面上有這個圖示（相似度 {score:.2f}）"
+        return "warn", f"畫面上沒有這個圖示（相似度 {score:.2f}），請在技能生效時測試"
+
+    def job_test_key(self, name, key):
+        """等使用者切回遊戲後按一次；5 秒內沒切回去就取消，不會按進別的程式。"""
+        deadline = time.monotonic() + 5
+
+        while not self.vision.game_ready():
+            if self.stop_event.is_set() or time.monotonic() > deadline:
+                return "warn", "5 秒內沒有切回遊戲，已取消"
+            self.publish()
+            time.sleep(0.1)
+
+        time.sleep(0.3)
+        visible, _ = self.vision.popup_visible(self.vision.grab())
+        if visible:
+            return "warn", "目前有驗證視窗，請先人工處理"
+        if self.stop_event.is_set() or not self.vision.game_ready():
+            return "warn", "遊戲視窗不在最前面，已取消"
+
+        with self.hold(key):
+            time.sleep(self.cfg["KEY_PRESS_TIME"])
+        log.info("[輔助] 測試按鍵：%s（%s）", name, key)
+        return "ok", f"已在遊戲中按下 {key}"
+
+    def job_diagnose(self):
+        checks = file_checks()
+        add = checks.append
+        frame = self.vision.grab()
+        found = self.vision.rect is not None
+
+        if frame.max() == 0:
+            add(Check("capture", "fail", "擷取到全黑畫面，請把遊戲改成視窗模式"))
+        elif not found:
+            add(Check("capture", "warn", f"可以擷取螢幕，但找不到標題為「{self.vision.window.title}」的視窗"))
+        else:
+            x1, y1, x2, y2 = self.vision.rect
+            add(Check("capture", "ok", f"已找到遊戲視窗（{x2 - x1}×{y2 - y1}）"))
+
+        visible, score = self.vision.popup_visible(frame)
+        add(Check(
+            "anchor", "warn" if visible else "ok",
+            "目前畫面上有驗證視窗，請人工處理" if visible
+            else f"樣板已載入，目前沒有驗證視窗（相似度 {score:.2f}）",
+        ))
+
+        model = self.detector.model
+        add(Check(
+            "model", "ok" if model else "fail",
+            "辨識模型已載入，包含玩家與菁英目標" if model
+            else "模型沒有載入，無法偵測玩家與菁英目標",
+        ))
+
+        need = "需要先開啟遊戲"
+        if not found:
+            checks += [Check(i, "none", need) for i in ("minimap", "player", "buffs")]
+        else:
+            self.observe()
+            area, x = self.minimap.area, self.map_x
+            add(Check(
+                "minimap", "ok" if x is not None else "warn" if area else "fail",
+                f"已找到自己的位置（X = {x:.0f}）" if x is not None
+                else "找到小地圖，但看不到自己的黃點" if area
+                else "找不到小地圖，請展開小地圖並確認沒有被遮住",
+            ))
+            player = self.find_player(self.objects)
+            add(Check(
+                "player", "ok" if player else "warn" if model else "none",
+                f"已辨識到玩家（信心度 {player['conf']:.0%}）" if player
+                else "目前畫面中辨識不到玩家" if model else "需要先載入模型",
+            ))
+            names = self.buffs.icons.icons
+            seen = [n for n in names if self.idle_scores.get(n, 0) >= self.buffs.icons.threshold]
+            add(Check(
+                "buffs", "none" if not names else "ok" if seen else "warn",
+                "沒有設定圖示的技能" if not names
+                else f"畫面上看到 {len(seen)} / {len(names)} 個：{'、'.join(seen)}" if seen
+                else "圖示已載入，但畫面上都沒看到；請在技能生效時再檢查",
+            ))
+
+        add(self.check_input())
+        return checks
+
+    def check_input(self):
+        """送出一個「放開 Shift」確認系統接受模擬輸入，不會影響遊戲。"""
+        event = qa.Input(1, qa.InputUnion(ki=qa.KeybdInput(0, 0x2A, 0x000A, 0, 0)))
+        sent = qa.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
+
+        if sent != 1:
+            return Check("input", "fail", "系統拒絕模擬按鍵")
+        if self.vision.window.hwnd and is_elevated(self.vision.window.hwnd) and not is_admin():
+            return Check("input", "fail", "遊戲以系統管理員身分執行，NN小助手也要用系統管理員身分開啟")
+        return Check("input", "ok", "系統接受模擬按鍵；實際效果可到技能管理用「試按鍵」確認")
+
+    # ----- 回報狀態 -----
+    def phase(self):
+        if self.stop_event.is_set():
+            return STOPPING, "正在放開按鍵並結束"
+        if self.human_reason:
+            return HUMAN, self.human_reason
+        if self.pause_event.is_set():
+            if self.pause_reason:
+                return PAUSED, self.pause_reason
+            return (PAUSED, "已手動暫停") if self.started else (READY, "")
+        if self.waiting:
+            return WAITING, "請點一下遊戲視窗，回到遊戲後會繼續"
+        return (ELITE, "") if self.elite_active else (RUNNING, "")
+
+    def publish(self, force=False):
+        now = time.monotonic()
+        paused = self.pause_event.is_set()
+
+        if not paused and not self.waiting:
+            self.run_seconds += min(1.0, now - self.last_tick)
+        self.last_tick = now
+
+        if not force and now - self.last_publish < self.PUBLISH_GAP:
+            return
+        self.last_publish = now
+
+        phase, detail = self.phase()
+        player = self.find_player(self.objects)
+        elites = [o for o in self.objects if o["label"] == self.cfg["CLASS_ELITE"]]
+        action, next_text = self.action, self.next_text
+
+        if phase in (READY, PAUSED):
+            action = "待命" if phase == READY else "已暫停"
+            next_text = f"前往 {self.current()['name']}"
+        elif phase == WAITING:
+            action, next_text = "等待遊戲視窗", "回到遊戲後繼續"
+
+        self.engine.publish(Status(
+            phase=phase,
+            detail=detail,
+            action=action,
+            next_action=next_text,
+            route=tuple(s["name"] for s in self.route["stations"]),
+            station=self.station,
+            lap=self.lap,
+            dwell_left=max(0.0, self.dwell_until - now) if self.dwell_until else self.hold_left,
+            held=tuple(sorted(self.held_keys)),
+            run_seconds=self.run_seconds,
+            last_fix=self.last_fix,
+            map_x=self.map_x,
+            home_x=self.home_x,
+            facing=self.facing,
+            player_conf=player["conf"] if player else None,
+            elite_found=self.elite_active,
+            elite_suspect=bool(elites) and not self.elite_active,
+            elite_conf=max((o["conf"] for o in elites), default=None),
+            elite_dx=self.elite_dx(self.objects),
+            elite_stage=self.stage,
+            skills=self.skill_status(paused),
+            using=self.using,
+            link=link_text(self.watch.node if self.watch else None),
+            map_name=self.seen_map if paused else self.current_map,
+        ))
+
+    def skill_status(self, paused):
+        now, out = time.monotonic(), []
+
+        for i, skill in enumerate(self.buffs.skills):
+            name, expires = skill["name"], self.buffs.expires[i]
+            remain = max(0.0, expires - now) if expires is not None else None
+
+            if self.using == name:
+                state = "casting"
+            elif skill["elite_only"] and not self.buffs.active[i]:
+                state = "elite"
+            elif not self.buffs.has_icon(i):
+                state = "timer" if remain else "unknown"
+            elif paused:
+                seen = self.idle_scores.get(name, 0) >= self.cfg["BUFF_ICON_THRESHOLD"]
+                state = "active" if seen else "missing"
+            else:
+                state = "active" if self.buffs.active[i] else "missing"
+
+            if state == "missing":
+                remain = self.buffs.cooldown_left(i) or None
+                state = "cooldown" if remain else state
+            out.append(Skill(name, skill["key"], state, remain, skill["duration"]))
+
+        return tuple(out)
+
+
+class NNLooter(MapGuard, dual.LooterRunner):
+    """沿用原本的撿物流程，加上地圖確認、安全機制與狀態回報。只給客戶版使用。"""
+
+    PUBLISH_GAP = 0.1
+    IDLE_GAP = 0.6
+    WAITING_STATE = "等待遊戲視窗切到最前面"
+
+    def __init__(self, engine, cfg, settings, node):
+        self.engine = engine
+        self.human_reason = self.pause_reason = ""
+        self.resumed = False
+        self.lost_since = None
+        self.run_seconds = 0.0
+        self.last_run = time.monotonic()
+        self.last_publish = self.last_idle = 0.0
+        self.reset_map()
+        super().__init__(cfg, settings, node)
+        if not self.detector.can_loot:
+            raise ValueError("撿物辨識模型無法使用，請更新或重新安裝")
+        self.load_routes()
+
+    # ----- 地圖 -----
+    def load_routes(self):
+        """只用發布的路線，和舊工具學到的 maps 資料夾分開。"""
+        for item, _ in self.engine.library:
+            profiles.loot_file(item)
+        self.ropes = dual.MapBook(profiles.LOOT_DIR)
+        self.ropes.climb_cost = lambda rope: self.score.climb_cost(self.map_name(), rope)
+
+    def glance(self):
+        self.observe()
+
+    def use_map(self, profile):
+        path = profiles.loot_file(profile)
+        if self.ropes.path == path:
+            return
+        self.ropes.load(path)
+        self.ropes.title = dual.MapBook.decode(profile["title"]), None
+        self.forget_map()
+        log.info("[定位] 地圖：%s", profile["name"])
+
+    def forget_map(self):
+        """清掉上一張地圖的記憶，和 LooterRunner.sync_map 換圖時相同。"""
+        self.ignored, self.failed, self.elsewhere, self.gone = [], [], [], []
+        self.exit_side, self.rope_top = {}, {}
+        self.visited, self.edge_fails = {}, {}
+        self.viewed = {-1: float("-inf"), 1: float("-inf")}
+
+    def sync_map(self, frame, now=False):
+        self.check_map()
+
+    # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
+    def toggle_pause(self):
+        if self.pause_event.is_set():
+            if self.engine.locked:
+                log.warning("[安全] 還沒設定技能按鍵，不能開始")
+                return
+            self.human_reason = self.pause_reason = ""
+            self.lost_since = None
+            self.resumed = self.need_map = True
+        super().toggle_pause()
+
+    def start_running(self):
+        if self.pause_event.is_set():
+            self.toggle_pause()
+
+    def pause(self):
+        if not self.pause_event.is_set():
+            self.toggle_pause()
+
+    # ----- 安全機制 -----
+    def halt(self, reason):
+        """自動暫停；只有使用者按「開始」或熱鍵才會繼續。"""
+        self.pause_reason = reason
+        self.pause_event.set()
+        self.keys.release_all()
+        log.warning("[安全] %s，已自動暫停", reason)
+
+    def auto_pause(self, reason):
+        self.halt(reason)
+        raise dual.Interrupted
+
+    def on_lost(self):
+        """連續讀不到小地圖就暫停，不一直空轉。"""
+        self.keys.release_all()
+        now = time.monotonic()
+        self.lost_since = self.lost_since or now
+        if now - self.lost_since >= self.cfg["SAFETY"]["map_seconds"]:
+            self.halt("小地圖連續讀取失敗")
+            return
+        log.warning("[定位] 讀不到小地圖，請確認小地圖已展開且沒有被遮住")
+        time.sleep(0.5)
+
+    def fail_shot(self, reason, target=None):
+        """客戶端不累積除錯截圖。"""
+
+    def hold_for_human(self, frame, score):
+        self.human_reason = "遊戲出現驗證視窗"
+        self.publish(force=True)
+        super().hold_for_human(frame, score)
+
+    # ----- 流程 -----
+    def step(self):
+        if self.need_map:
+            self.set_state("辨識地圖")
+            self.find_map()
+        super().step()
+
+    def observe(self):
+        frame = super().observe()
+        if self.pos is not None:
+            self.lost_since = None
+        return frame
+
+    def poll_link(self):
+        """原本的迴圈在執行、等待與暫停時都會呼叫這裡，順便回報狀態。"""
+        super().poll_link()
+        if self.pause_event.is_set() and not self.stop_event.is_set():
+            self.on_idle()
+        self.publish()
+
+    def on_idle(self):
+        """暫停期間只看不動。"""
+        self.engine.take_profile()
+        if self.pending_popup is None and self.engine.take_start():
+            self.start_running()
+            return
+        if time.monotonic() - self.last_idle < self.IDLE_GAP:
+            return
+        self.last_idle = time.monotonic()
+        frame = self.vision.grab()
+        if self.vision.rect is None:
+            self.seen_map = ""
+            return
+        self.minimap.player_pos(frame)     # 順便找出小地圖的位置
+        profile, _ = self.read_map()
+        self.seen_map = profile["name"] if profile else ""
+
+    def run(self):
+        """和 LooterRunner.run 相同，但不註冊記錄繩底與學習路線的熱鍵。"""
+        qa.keyboard.add_hotkey(self.cfg["HOTKEY_PAUSE"], self.toggle_pause)
+        qa.keyboard.add_hotkey(self.cfg["HOTKEY_EXIT"], self.request_stop)
+        log.info("[安全] 撿物核心就緒，等待啟動")
+        try:
+            self.loop()
+        except qa.pydirectinput.FailSafeException:
+            log.warning("觸發安全停止")
+        finally:
+            qa.keyboard.unhook_all_hotkeys()
+            qa.pydirectinput.FAILSAFE = False
+            self.keys.release_all()
+            self.vision.sct.close()
+            log.info("程式已安全結束")
+
+    # ----- 回報狀態 -----
+    def phase(self):
+        if self.stop_event.is_set():
+            return STOPPING, "正在放開按鍵並結束"
+        if self.human_reason or self.pending_popup is not None:
+            return HUMAN, self.human_reason or "遊戲出現驗證視窗"
+        if self.pause_event.is_set():
+            if self.pause_reason:
+                return PAUSED, self.pause_reason
+            return (PAUSED, "已手動暫停") if self.resumed else (READY, "")
+        if self.state == self.WAITING_STATE:
+            return WAITING, "請點一下遊戲視窗，回到遊戲後會繼續"
+        return RUNNING, ""
+
+    def publish(self, force=False):
+        now = time.monotonic()
+        phase, detail = self.phase()
+        if phase == RUNNING:
+            self.run_seconds += min(1.0, now - self.last_run)
+        self.last_run = now
+        if not force and now - self.last_publish < self.PUBLISH_GAP:
+            return
+        self.last_publish = now
+
+        self.engine.publish(Status(
+            phase=phase,
+            detail=detail,
+            action="待命" if phase == READY else "已暫停" if phase == PAUSED else self.state or "準備中",
+            held=tuple(sorted(self.keys.held)),
+            run_seconds=self.run_seconds,
+            map_x=self.pos[0] if self.pos else None,
+            link=link_text(self.node),
+            map_name=self.seen_map if self.pause_event.is_set() else self.current_map,
+            picked=self.pick_count,
+        ))
+
+
+def link_text(node):
+    if node is None:
+        return ""
+    return "已和另一台電腦配對" if node.peer else "等待另一台電腦"
+
+
+class _NoSamples:
+    """待命時不儲存訓練用截圖。"""
+
+    @staticmethod
+    def save(frame, detections):
+        pass
+
+
+# ---------- 系統檢查 ----------
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except OSError:
+        return False
+
+
+def is_elevated(hwnd):
+    """視窗所屬程式是否以系統管理員身分執行；查不到時視為沒有。"""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    advapi.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    process = kernel.OpenProcess(0x1000, False, pid.value)
+    if not process:
+        return ctypes.get_last_error() == 5
+
+    token = wintypes.HANDLE()
+    try:
+        if not advapi.OpenProcessToken(process, 0x0008, ctypes.byref(token)):
+            return ctypes.get_last_error() == 5      # 權限比自己高才會被拒絕
+        value, size = wintypes.DWORD(), wintypes.DWORD()
+        advapi.GetTokenInformation(token, 20, ctypes.byref(value), 4, ctypes.byref(size))
+        return bool(value.value)
+    finally:
+        if token:
+            kernel.CloseHandle(token)
+        kernel.CloseHandle(process)
+
+
+def file_checks():
+    """不需要啟動核心就能做的檢查。"""
+    cfg = qa.CONFIG
+    needed = {
+        "驗證視窗樣板": cfg["ANCHOR_IMAGE"],
+        "小地圖樣板": cfg["MINIMAP_TITLE_IMAGE"],
+        "辨識模型": cfg["YOLO_MODEL_PATH"],
+    }
+    missing = [
+        f"{label}（{path}）" for label, path in needed.items()
+        if not qa.resolve(path).is_file()
+    ]
+    return [Check(
+        "files", "fail" if missing else "ok",
+        "缺少：" + "、".join(missing) if missing else "必要檔案都在",
+    )]
+
+
+# ---------- 介面使用的入口 ----------
+class Engine:
+    """管理背景執行緒。所有方法都會立刻返回，可以安全地從介面執行緒呼叫。"""
+
+    def __init__(self, profile, library=None, settings=None, chosen=False):
+        """library：客戶版的 [地圖設定]，核心會依畫面自動選用；開發者版為 None。
+
+        settings：客戶版的連線與撿物設定（qa_dual 格式），MODE 決定打怪或撿物。
+        chosen：library 只有一張，而且是客戶自己選的。
+        """
+        self.profile = profile
+        self.library = self.masks(library)
+        self.settings, self.chosen = settings, chosen
+        self.locked = False                # 客戶還沒設定技能按鍵時，熱鍵也不能開始
+        self.events = queue.Queue()
+        self.results = queue.Queue()
+        self.jobs = queue.Queue()
+        self.runner = None
+        self.thread = None
+        self.error = ""
+        self._lock = threading.Lock()
+        self._status = self.blank()
+        self._pending = None
+        self._start = False
+        self._stop = False
+        self._reload = False
+
+        dual.LOG_DIR.mkdir(exist_ok=True)
+        to_file = logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        to_file.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        self.handlers = to_file, EventHandler(self.events)
+        for handler in self.handlers:
+            log.addHandler(handler)
+
+    @staticmethod
+    def masks(library):
+        if library is None:
+            return None
+        return tuple((item, dual.MapBook.decode(item["title"])) for item in library)
+
+    def use_library(self, library, chosen=False):
+        """客戶換了地圖；下次開始時會重新確認地圖。"""
+        self.chosen = False                # 換到一半時不能相信舊的選擇
+        self.library = self.masks(library)
+        self.chosen = chosen
+        self.apply(library[0])
+
+    def configure(self, library, settings, chosen=False):
+        """換模式、按鍵或連線；核心停止後，下次載入才會使用新的設定。"""
+        self.settings = settings
+        self.use_library(library, chosen)
+
+    def blank(self, phase=STOPPED, detail=""):
+        route = profiles.active_route(self.profile)
+        return Status(
+            phase=phase, detail=detail, action="—", next_action="—",
+            route=tuple(s["name"] for s in route["stations"]),
+            skills=tuple(
+                Skill(s["name"], s["key"], "unknown", None, s["duration"])
+                for s in self.profile["skills"] if s["enabled"]
+            ),
+        )
+
+    # ----- 核心執行緒使用 -----
+    def publish(self, status):
+        with self._lock:
+            self._status = status
+
+    def take_profile(self):
+        with self._lock:
+            profile, self._pending = self._pending, None
+            return profile
+
+    def take_start(self):
+        with self._lock:
+            start, self._start = self._start, False
+            return start
+
+    # ----- 介面執行緒使用 -----
+    @property
+    def alive(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def status(self):
+        with self._lock:
+            status, stopping = self._status, self._stop
+        if self.alive and stopping:
+            return replace(status, phase=STOPPING, detail="正在放開按鍵並結束", held=())
+        return status
+
+    def launch(self):
+        """載入核心並待命，不會開始動作。"""
+        if self.alive:
+            return
+        self.error = ""
+        self._stop = False
+        self.publish(self.blank(LOADING, "正在載入辨識模型"))
+        self.thread = threading.Thread(target=self._work, name="nn-core", daemon=True)
+        self.thread.start()
+
+    def start(self):
+        if self.alive and self._stop:
+            return
+        with self._lock:
+            self._start = True
+        self.launch()
+
+    def pause(self):
+        with self._lock:
+            self._start = False
+        runner = self.runner
+        if runner is not None:
+            runner.pause()
+
+    def stop(self):
+        with self._lock:
+            self._start = False
+            self._stop = self.alive
+        runner = self.runner
+        if runner is not None:
+            runner.request_stop()
+        self._send_key_ups()
+
+    def release_all(self):
+        """先暫停再放開，否則核心會馬上把技能按回去。"""
+        self.pause()
+        self._send_key_ups()
+        log.info("[安全] 已釋放所有按鍵")
+
+    def _send_key_ups(self):
+        keys = {"left", "right", "up", "down", *self.profile["keys"].values()}
+        keys.update(s["key"] for s in self.profile["skills"])
+        runner = self.runner
+        if runner is not None:
+            keys.update((runner.cfg["AREA_SKILL_KEY"], runner.cfg["SINGLE_SKILL_KEY"]))
+            keys.update(s["key"] for s in runner.cfg["BUFF_SKILLS"])
+            if isinstance(runner, NNLooter):
+                keys.update(runner.keys.allowed)
+        for key in keys:
+            if profiles.valid_key(key):
+                qa.send_key(key, up=True)
+
+    def apply(self, profile):
+        """執行中會等到兩個動作之間才套用，不會打斷正在按住的技能。"""
+        with self._lock:
+            self.profile = profile
+            self._pending = profile if self.alive else None
+        if not self.alive:
+            self.publish(self.blank(ERROR if self.error else STOPPED, self.error))
+
+    def rehome(self):
+        """下次開始時，以當時站的位置當作新的起點。"""
+        runner = self.runner
+        if runner is None or self.status().phase not in (READY, PAUSED, HUMAN):
+            return False
+        runner.rehome_event.set()
+        return True
+
+    def reload_icons(self):
+        """圖示檔更新後重新讀取，設定不變。"""
+        with self._lock:
+            self._reload = True
+            if self.alive and self._pending is None:
+                self._pending = self.profile
+
+    def take_reload(self):
+        with self._lock:
+            again, self._reload = self._reload, False
+            return again
+
+    def request(self, kind, *args):
+        """要求核心做測試；只有待命或暫停時可用，結果會放進 results。"""
+        if self.runner is None or self.status().phase not in (READY, PAUSED, HUMAN):
+            return False
+        self.jobs.put((kind, args))
+        return True
+
+    def _settings(self):
+        if self.settings is not None:
+            return {**self.settings, "WINDOW_TITLE": self.profile["window_title"]}
+        try:
+            settings = (
+                dual.load_settings() if self.profile["link"] else dual.default_settings()
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            log.warning("settings.json 無法讀取，雙機連動改用預設值：%s", exc)
+            settings = dual.default_settings()
+        settings["MODE"] = "ATTACKER"
+        settings["WINDOW_TITLE"] = self.profile["window_title"]
+        settings["NETWORK"]["ENABLED"] = self.profile["link"]
+        return settings
+
+    def _work(self):
+        """截圖物件只能在建立它的執行緒使用，所以整個核心都在這裡建立。"""
+        node = None
+        try:
+            qa.pydirectinput.FAILSAFE = True
+            settings = self._settings()
+            mode = settings["MODE"]
+            with dual.only_one(mode):
+                node = dual.open_link(settings, mode)
+                self.take_profile()
+                kind = NNLooter if mode == "LOOTER" else NNRunner
+                runner = kind(self, profiles.core_config(self.profile), settings, node)
+                self.runner = runner
+                if self._stop:
+                    runner.request_stop()
+                runner.run()
+        except ValueError as exc:
+            self.error = str(exc)
+            log.error("無法啟動：%s", exc)
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}：{exc}"
+            log.exception("程式執行失敗：%s", exc)
+        finally:
+            self.runner = None
+            if node is not None:
+                node.close()
+            while not self.jobs.empty():
+                kind, args = self.jobs.get_nowait()
+                self.results.put((kind, args, RuntimeError("核心已停止")))
+            self._send_key_ups()
+            with self._lock:
+                self._start = False
+                self._status = self.blank(ERROR if self.error else STOPPED, self.error)

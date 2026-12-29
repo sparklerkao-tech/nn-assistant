@@ -1,0 +1,880 @@
+# -*- coding: utf-8 -*-
+"""啟動器與更新：先檢查更新，再開啟小工具（qa_tool.pyw）。
+
+更新檔以私鑰簽章，私鑰只存在開發者電腦（使用者資料夾的 .maple_tool，並以 Windows 帳號加密）。
+其他電腦只用下面的公鑰驗證，簽章或雜湊不符的檔案一律不安裝。
+
+開發者也可以用指令操作：
+    python updater.py logs 192.168.1.67     取回另一台的紀錄
+    python updater.py push 192.168.1.67     更新另一台
+"""
+
+import calendar
+import ctypes
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from collections import deque
+from ctypes import wintypes
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+WORK_DIR = BASE_DIR / "update"
+STAGE_DIR = WORK_DIR / "staging"
+BACKUP_DIR = WORK_DIR / "backup"
+STATE_FILE = WORK_DIR / "state.json"
+OK_FILE = WORK_DIR / "ok"
+RESUME_FILE = WORK_DIR / "resume"
+VERSION_FILE = BASE_DIR / "version.json"
+SOURCE_FILE = BASE_DIR / "update_source.json"
+PULL_DIR = BASE_DIR / "第二台紀錄"
+KEY_DIR = Path.home() / ".maple_tool"
+KEY_FILE = KEY_DIR / "signing.key"
+SITE_DIR = KEY_DIR / "site"
+
+RAW_URL = "https://raw.githubusercontent.com/{repo}/main/"
+RESTART = 76                               # 小工具以此結束碼要求啟動器安裝更新並重開
+REMOTE_PORT_OFFSET = 10                    # 遠端管理的 TCP 埠＝NETWORK.PORT＋10
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# 會更新的程式檔；設定、地圖與紀錄屬於使用者，永遠不碰
+FILES = (
+    "qa_dual.py", "qa_runner.py", "qa_tool.pyw", "updater.py", "啟動小工具.bat",
+    "anchor.png", "best.pt", "item.pt", "update_source.json",
+)
+# 產品名稱、主程式與必要檔案；NN小助手由 nn_update.py 換成自己的值
+TITLE = "水靈谷小工具"
+TOOL = "qa_tool.pyw"
+REQUIRED = ("qa_dual.py", "qa_runner.py", "qa_tool.pyw", "updater.py")
+AUTO_CHECK = True                          # 每次開啟時自動檢查並安裝更新
+FILE_PATTERN = re.compile(r"ui_templates/[A-Za-z0-9_]+\.png")
+MAX_FILE = 200_000_000
+MAX_JSON = 1_000_000
+
+PUBLIC_N = int(
+    "caf55b7983d78feeaf2c58b10230e2436467005725e0a6eeab60e079f0e8fb75d3bd44b556d8"
+    "9d8b2e845be75e63a15a29c26bc7fd164813b68c61dfdd2dbcdd7e5d641724b9513174bcfee4"
+    "b42e0fe27603a3698f6e193b1b3e1b3ef537ab16c7b3e73df5f3f7e374ddcb92e0708102e6a4"
+    "90510d77eb9a154184bbaf4530476c65a9045b24f11c691b329e8589fb4a42f2e251c5c54d71"
+    "de306ea58a391a7d28ee00495dc96ae5e355987ac70df0fa927fa18607371eedf5be22cb2215"
+    "5ee1bcf6c2ff947c94511dd45e658631e0b5fa9e8035d5a755afb5fe2c57aef2e6f491576e39"
+    "6569e5e9244e6bd3aff6700b50cf576bb81ad8951bca3f359c33f7cfb8c925bc478f0e9db0bd"
+    "38dddd18822b65424a18fa77388312670be47cbdf139d69185d5452d57a52497633f02cadecd"
+    "8cd997214cb58e1614ec043c4229c82e392c9b0c59d260b3f62670a0feb0e55c82f586348be2"
+    "732001580790c553fcde5a27404e306bfc052428ec441d17a79e841974c0b1ad84f23aa680ea"
+    "34f74b07",
+    16,
+)
+PUBLIC_E = 65537
+
+
+class UpdateError(Exception):
+    """可以直接顯示給使用者看的錯誤。"""
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------- 簽章（RSA PKCS#1 v1.5 + SHA-256） ----------
+def encoded(data):
+    size = (PUBLIC_N.bit_length() + 7) // 8
+    tail = bytes.fromhex("3031300d060960864801650304020105000420")
+    tail += hashlib.sha256(data).digest()
+    return int.from_bytes(
+        b"\x00\x01" + b"\xff" * (size - len(tail) - 3) + b"\x00" + tail, "big"
+    )
+
+
+def verify(data, signature):
+    try:
+        value = int(signature, 16)
+    except (TypeError, ValueError):
+        return False
+    return 0 < value < PUBLIC_N and pow(value, PUBLIC_E, PUBLIC_N) == encoded(data)
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+def dpapi(data, protect):
+    """用目前的 Windows 帳號加解密，檔案被複製到別處也無法使用。"""
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes = (ctypes.c_void_p,)
+    call = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    result = Blob()
+
+    if not call(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise UpdateError("無法使用簽章金鑰，請確認是用同一個 Windows 帳號登入")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free(result.data)
+
+
+def is_developer():
+    return KEY_FILE.is_file()
+
+
+def sign(data):
+    if not is_developer():
+        raise UpdateError("這台電腦沒有簽章金鑰，不能發佈更新")
+    private = int(dpapi(KEY_FILE.read_bytes(), False), 16)
+    value = pow(encoded(data), private, PUBLIC_N)
+    signature = f"{value:x}"
+    if not verify(data, signature):
+        raise UpdateError("簽章金鑰和程式裡的公鑰不符")
+    return signature
+
+
+# ---------- 更新檔 ----------
+def allowed(name):
+    return name in FILES or FILE_PATTERN.fullmatch(name) is not None
+
+
+def scrub_model(data):
+    """訓練出來的模型會記住訓練電腦的路徑，發佈前把 Windows 使用者名稱遮掉。"""
+    user = Path.home().name.encode("utf-8")
+    old, new = b"Users\\" + user + b"\\", b"Users\\" + b"x" * len(user) + b"\\"
+    if old not in data:
+        return data
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(out, "w") as target:
+        for info in source.infolist():
+            content = source.read(info)
+            clean = zipfile.ZipInfo(info.filename, (1980, 1, 1, 0, 0, 0))
+            target.writestr(clean, content.replace(old, new))
+    return out.getvalue()
+
+
+def current_files():
+    names = [n for n in FILES if (BASE_DIR / n).is_file()]
+    names += [
+        f"ui_templates/{p.name}" for p in sorted((BASE_DIR / "ui_templates").glob("*.png"))
+    ]
+    out = {}
+
+    for name in names:
+        if not allowed(name):
+            raise UpdateError(f"檔名只能用英文、數字和底線：{name}")
+        data = (BASE_DIR / name).read_bytes()
+        out[name] = scrub_model(data) if name.endswith(".pt") else data
+    return out
+
+
+def check_code(name, data):
+    if name.endswith((".py", ".pyw")):
+        try:
+            compile(data, name, "exec")
+        except (SyntaxError, ValueError) as exc:
+            raise UpdateError(f"{name} 有語法錯誤，不能更新：{exc}") from None
+
+
+def build_release():
+    """把目前的程式做成更新檔，回傳 (簽章過的 JSON, {雜湊: 內容})。"""
+    files = current_files()
+    for name in REQUIRED:
+        if name not in files:
+            raise UpdateError(f"缺少 {name}")
+
+    for name, data in files.items():
+        check_code(name, data)
+
+    manifest = json.dumps({
+        "version": int(time.strftime("%Y%m%d%H%M%S", time.gmtime())),
+        "files": {n: [sha256(d), len(d)] for n, d in files.items()},
+    }, ensure_ascii=False)
+    signature = sign(b"maple-release\n" + manifest.encode("utf-8"))
+    raw = json.dumps({"manifest": manifest, "sig": signature}).encode("utf-8")
+    return raw, {sha256(d): d for d in files.values()}
+
+
+def open_release(raw):
+    """驗證簽章並回傳內容；任何不對勁都視為無效。"""
+    try:
+        envelope = json.loads(raw)
+        text = envelope["manifest"]
+        if not verify(b"maple-release\n" + text.encode("utf-8"), envelope["sig"]):
+            raise UpdateError("更新檔的簽章不正確，已拒絕安裝")
+
+        manifest = json.loads(text)
+        int(manifest["version"])
+        for name, (digest, size) in manifest["files"].items():
+            if not (
+                allowed(name) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and 0 <= size <= MAX_FILE
+            ):
+                raise UpdateError(f"更新檔含有不允許的檔案：{name}")
+        return manifest
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise UpdateError("更新檔內容不完整") from None
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def installed_version():
+    try:
+        return int(read_json(VERSION_FILE).get("version", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def version_text(version=None):
+    text = str(installed_version() if version is None else version)
+    if len(text) != 14:
+        return "初始版本"
+    try:
+        # 版本號是 UTC 時間，顯示成當地時間
+        stamp = time.strptime(text + "+0000", "%Y%m%d%H%M%S%z")
+        return time.strftime("%Y/%m/%d %H:%M", time.localtime(calendar.timegm(stamp)))
+    except ValueError:
+        return text
+
+
+def changed_files(manifest):
+    out = {}
+    for name, (digest, size) in manifest["files"].items():
+        try:
+            same = sha256((BASE_DIR / name).read_bytes()) == digest
+        except OSError:
+            same = False
+        if not same:
+            out[name] = digest, size
+    return out
+
+
+def check_newer(manifest):
+    if manifest["version"] <= installed_version():
+        raise UpdateError("已經是最新版本")
+    if manifest["version"] == read_json(STATE_FILE).get("bad"):
+        raise UpdateError("這個版本之前開不起來，等下一版再更新")
+
+
+def stage(raw, fetch):
+    """下載有變動的檔案到暫存區，全部驗證通過才算數。回傳變動的檔案數。"""
+    manifest = open_release(raw)
+    check_newer(manifest)
+    changed = changed_files(manifest)
+    shutil.rmtree(STAGE_DIR, ignore_errors=True)
+    STAGE_DIR.mkdir(parents=True)
+
+    for name, (digest, size) in changed.items():
+        path = STAGE_DIR / digest
+        if path.is_file():
+            continue
+        data = fetch(digest, size)
+        if len(data) != size or sha256(data) != digest:
+            raise UpdateError(f"{name} 下載不完整，請稍後再試")
+        check_code(name, data)
+        path.write_bytes(data)
+
+    # 最後才寫，沒有這個檔案就代表還沒下載完
+    (STAGE_DIR / "release.json").write_bytes(raw)
+    return len(changed)
+
+
+def apply_staged():
+    """安裝暫存區的更新；中途失敗會還原。沒有待安裝的更新時回傳 False。"""
+    try:
+        raw = (STAGE_DIR / "release.json").read_bytes()
+    except OSError:
+        return False
+
+    try:
+        manifest = open_release(raw)
+        check_newer(manifest)
+        changed = changed_files(manifest)
+        shutil.rmtree(BACKUP_DIR, ignore_errors=True)
+        BACKUP_DIR.mkdir(parents=True)
+        new = []
+
+        for name, (digest, _) in changed.items():
+            data = (STAGE_DIR / digest).read_bytes()
+            if sha256(data) != digest:
+                raise UpdateError(f"{name} 內容不正確")
+            target = BASE_DIR / name
+            if target.is_file():
+                saved = BACKUP_DIR / name
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target, saved)
+            else:
+                new.append(name)
+
+        old = installed_version()
+        STATE_FILE.write_text(json.dumps({
+            "pending": manifest["version"], "previous": old, "new": new,
+        }), encoding="utf-8")
+        OK_FILE.unlink(missing_ok=True)
+
+        try:
+            for name, (digest, _) in changed.items():
+                target = BASE_DIR / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(STAGE_DIR / digest, target)
+            VERSION_FILE.write_text(
+                json.dumps({"version": manifest["version"]}), encoding="utf-8"
+            )
+        except OSError as exc:
+            rollback(mark_bad=False)
+            raise UpdateError(f"檔案無法更新，已還原舊版：{exc}") from None
+        return True
+    finally:
+        shutil.rmtree(STAGE_DIR, ignore_errors=True)
+
+
+def rollback(mark_bad=True):
+    """還原更新前的檔案。"""
+    state = read_json(STATE_FILE)
+    if BACKUP_DIR.is_dir():
+        for saved in BACKUP_DIR.rglob("*"):
+            name = saved.relative_to(BACKUP_DIR).as_posix()
+            if saved.is_file() and allowed(name):
+                shutil.copyfile(saved, BASE_DIR / name)
+
+    for name in state.get("new", []):
+        if allowed(name):
+            (BASE_DIR / name).unlink(missing_ok=True)
+
+    VERSION_FILE.write_text(
+        json.dumps({"version": state.get("previous", 0)}), encoding="utf-8"
+    )
+    STATE_FILE.write_text(
+        json.dumps({"bad": state.get("pending")} if mark_bad else {}), encoding="utf-8"
+    )
+
+
+def mark_ok():
+    """小工具成功開啟後呼叫，代表這一版可以用。"""
+    if read_json(STATE_FILE).get("pending"):
+        WORK_DIR.mkdir(exist_ok=True)
+        OK_FILE.touch()
+
+
+# ---------- 網路更新 ----------
+def valid_repo(repo):
+    return re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}", repo) is not None
+
+
+def source_repo():
+    repo = str(read_json(SOURCE_FILE).get("repo", ""))
+    return repo if valid_repo(repo) else ""
+
+
+def download(url, limit):
+    request = urllib.request.Request(url, headers={"User-Agent": "maple-tool"})
+    with urllib.request.urlopen(request, timeout=6) as reply:
+        data = reply.read(limit + 1)
+    if len(data) > limit:
+        raise UpdateError("下載的檔案大小不正確")
+    return data
+
+
+def stage_online(progress=lambda text: None):
+    """有新版就下載到暫存區並回傳 True。"""
+    repo = source_repo()
+    if not repo:
+        return False
+
+    base = RAW_URL.format(repo=repo)
+    raw = download(base + "release.json", MAX_JSON)
+    if open_release(raw)["version"] <= installed_version():
+        return False
+
+    def fetch(digest, size):
+        progress("正在下載新版本…")
+        return download(f"{base}files/{digest}", size)
+
+    stage(raw, fetch)
+    return True
+
+
+def git(*args, check=True):
+    done = subprocess.run(
+        ["git", "-c", "user.name=maple-tool", "-c", "user.email=release@localhost",
+         "-c", "core.autocrlf=false", *args],
+        cwd=SITE_DIR, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", creationflags=NO_WINDOW, timeout=600,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    if check and done.returncode:
+        raise UpdateError(f"上傳失敗：{done.stderr.strip()[-300:]}")
+    return done.returncode == 0
+
+
+def publish(repo):
+    """把目前的程式發佈到公開的 GitHub 儲存庫，回傳版本號。"""
+    if not valid_repo(repo):
+        raise UpdateError("GitHub 儲存庫格式是「帳號/名稱」")
+    if not is_developer():
+        raise UpdateError("這台電腦沒有簽章金鑰，不能發佈更新")
+
+    SOURCE_FILE.write_text(json.dumps({"repo": repo}), encoding="utf-8")
+    raw, blobs = build_release()
+    url = f"https://github.com/{repo}.git"
+    if SITE_DIR.is_dir():
+        shutil.rmtree(SITE_DIR, onexc=force_remove)
+    SITE_DIR.mkdir(parents=True)
+    git("init", "-b", "main")
+
+    # 接在線上現有的內容後面；全新的儲存庫沒有 main，會抓不到
+    if git("fetch", "--depth", "1", url, "main", check=False):
+        git("reset", "--soft", "FETCH_HEAD")
+        git("read-tree", "--empty")
+
+    (SITE_DIR / "files").mkdir()
+    for digest, data in blobs.items():
+        (SITE_DIR / "files" / digest).write_bytes(data)
+    (SITE_DIR / "release.json").write_bytes(raw)
+    git("add", "-A")
+    git("commit", "-m", "更新")
+    git("push", url, "HEAD:refs/heads/main")
+    return open_release(raw)["version"]
+
+
+def force_remove(function, path, _):
+    os.chmod(path, 0o700)                  # git 的物件檔是唯讀
+    function(path)
+
+
+def make_installer(target):
+    """做一份給新使用者的完整程式，不含任何個人設定、地圖與紀錄。"""
+    raw, _ = build_release()
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as pack:
+        for name, data in current_files().items():
+            pack.writestr(f"{TITLE}/{name}", data)
+        pack.writestr(
+            f"{TITLE}/{VERSION_FILE.name}",
+            json.dumps({"version": open_release(raw)["version"]}),
+        )
+
+
+# ---------- 遠端管理（只接受持有私鑰的電腦） ----------
+def send_bytes(sock, data):
+    sock.sendall(struct.pack(">I", len(data)) + data)
+
+
+def recv_bytes(sock, limit):
+    def exactly(size):
+        out = bytearray()
+        while len(out) < size:
+            part = sock.recv(min(1 << 16, size - len(out)))
+            if not part:
+                raise UpdateError("連線中斷")
+            out += part
+        return bytes(out)
+
+    size = struct.unpack(">I", exactly(4))[0]
+    if size > limit:
+        raise UpdateError("收到的資料太大")
+    return exactly(size)
+
+
+def send_json(sock, data):
+    send_bytes(sock, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def recv_json(sock):
+    data = json.loads(recv_bytes(sock, MAX_JSON))
+    if not isinstance(data, dict):
+        raise UpdateError("收到的資料格式不對")
+    if "error" in data:
+        raise UpdateError(str(data["error"])[:200])
+    return data
+
+
+LOG_PATTERN = re.compile(
+    r"settings\.json|logs/[A-Za-z0-9_]+\.log|logs/fail_\d+_\d+\.png|logs/loot_scores\.json"
+    r"|evidence/popup_\d+_\d+\.png|my_icons/[A-Za-z0-9_]+\.png|maps/[^/\\:*?\"<>|.][^/\\:*?\"<>|]*\.json"
+)
+LOG_LIMIT = 30_000_000
+
+
+def log_files():
+    """遠端除錯會用到的檔案：紀錄、最近的截圖、設定與地圖。"""
+    def newest(pattern, count):
+        found = sorted(BASE_DIR.glob(pattern), key=lambda p: p.stat().st_mtime)
+        return found[-count:]
+
+    paths = [
+        BASE_DIR / "settings.json", *BASE_DIR.glob("logs/*.log"),
+        BASE_DIR / "logs" / "loot_scores.json",
+        *BASE_DIR.glob("maps/*.json"), *BASE_DIR.glob("my_icons/*.png"), *newest("logs/fail_*.png", 30),
+        *newest("evidence/popup_*.png", 5),
+    ]
+    out = {}
+    for path in paths:
+        name = path.relative_to(BASE_DIR).as_posix()
+        if path.is_file() and LOG_PATTERN.fullmatch(name):
+            stat = path.stat()
+            out[name] = [stat.st_size, int(stat.st_mtime)]
+    return out
+
+
+def map_title(text):
+    """地圖檔裡名稱圖樣的 (高, 寬, 白點座標)；格式不對回傳 None。"""
+    try:
+        rows = json.loads(text)["title"]
+        dots = {(y, x) for y, row in enumerate(rows) for x, c in enumerate(row) if c == "#"}
+        return (len(rows), len(rows[0]), dots) if dots else None
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def same_map(a, b):
+    """檔名可能不同，要比對名稱圖樣才知道是不是同一張地圖。"""
+    if a is None or b is None or abs(a[0] - b[0]) > 2 or abs(a[1] - b[1]) > 2:
+        return False
+    return len(a[2] & b[2]) >= 0.85 * len(a[2] | b[2])
+
+
+def known_titles(folder):
+    return [map_title(p.read_text(encoding="utf-8")) for p in folder.glob("*.json")]
+
+
+class RemoteServer:
+    """讓主控電腦更新這台並讀取紀錄；使用者勾選允許後才會開啟。"""
+
+    def __init__(self, port, on_update, log):
+        self.on_update = on_update
+        self.log = log
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            self.sock.bind(("", port))
+            self.sock.listen(4)
+        except OSError:
+            self.sock.close()
+            raise
+        self.closed = False
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        while not self.closed:
+            try:
+                client, address = self.sock.accept()
+            except OSError:
+                return
+            with client:
+                try:
+                    client.settimeout(15)
+                    self.serve(client, address[0])
+                except UpdateError as exc:
+                    self.reply_error(client, str(exc))
+                except Exception as exc:
+                    self.log.warning("[遠端] 處理要求失敗：%s", exc)
+                    self.reply_error(client, "對方處理失敗")
+
+    @staticmethod
+    def reply_error(client, text):
+        try:
+            send_json(client, {"error": text})
+        except OSError:
+            pass
+
+    def serve(self, client, host):
+        nonce = secrets.token_hex(16)
+        send_json(client, {"nonce": nonce})
+        message = recv_json(client)
+        text = str(message.get("request", ""))
+
+        if not verify(f"maple-request\n{nonce}\n{text}".encode("utf-8"), message.get("sig")):
+            self.log.warning("[遠端] 拒絕 %s：沒有正確的簽章", host)
+            raise UpdateError("沒有權限")
+
+        request = json.loads(text)
+        if request["cmd"] == "logs":
+            self.send_logs(client, request["have"])
+        elif request["cmd"] == "update":
+            self.receive_update(client, request["release"])
+        elif request["cmd"] == "maps":
+            self.receive_maps(client, request["maps"])
+        else:
+            raise UpdateError("不認得的要求")
+
+    def receive_maps(self, client, maps):
+        """只補上這台沒有的地圖；自己學過或刪掉的都不動。"""
+        folder = BASE_DIR / "maps"
+        added = 0
+        known = known_titles(folder)
+        for name, text in maps.items():
+            if not LOG_PATTERN.fullmatch(f"maps/{name}"):
+                raise UpdateError("地圖檔名不正確")
+            json.loads(text)
+            deleted = any((folder / "已刪除").glob(f"{glob.escape(name[:-5])}_*.json"))
+            title = map_title(text)
+            if (
+                (folder / name).exists() or deleted
+                or any(same_map(title, k) for k in known)
+            ):
+                continue
+            folder.mkdir(exist_ok=True)
+            (folder / name).write_text(text, encoding="utf-8")
+            added += 1
+
+        send_json(client, {"added": added})
+        if added:
+            self.log.info("[地圖] 收到 %d 張地圖的路線", added)
+            self.on_update()
+
+    def send_logs(self, client, have):
+        files = {n: s for n, s in log_files().items() if have.get(n) != s}
+        send_json(client, {"files": files, "version": installed_version()})
+        for name in files:
+            data = (BASE_DIR / name).read_bytes()
+            send_bytes(client, data[-LOG_LIMIT:])
+
+    def receive_update(self, client, release):
+        raw = release.encode("utf-8")
+        manifest = open_release(raw)
+        need = {d: s for d, s in changed_files(manifest).values()}
+        if need:
+            check_newer(manifest)
+        send_json(client, {"need": need})
+        if not need:
+            return                         # 內容完全一樣，不必重新啟動
+
+        blobs = {digest: recv_bytes(client, size) for digest, size in need.items()}
+        stage(raw, lambda digest, _: blobs[digest])
+        send_json(client, {"ok": True})
+        self.log.info("[更新] 收到主控電腦的新版本，準備重新啟動")
+        self.on_update()
+
+    def close(self):
+        self.closed = True
+        self.sock.close()
+
+
+def connect(host, port, request):
+    try:
+        sock = socket.create_connection((host, port), timeout=4)
+    except OSError:
+        raise UpdateError(
+            f"連不到 {host}，請確認那台的小工具開著、有勾選允許遠端管理，防火牆也允許"
+        ) from None
+
+    try:
+        sock.settimeout(60)
+        nonce = str(recv_json(sock)["nonce"])
+        if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            raise UpdateError("對方的回應不正確")
+        text = json.dumps(request, ensure_ascii=False)
+        signature = sign(f"maple-request\n{nonce}\n{text}".encode("utf-8"))
+        send_json(sock, {"request": text, "sig": signature})
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def remote(function):
+    """把連線過程的各種例外換成看得懂的說明。"""
+    def call(*args):
+        try:
+            return function(*args)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise UpdateError(f"和另一台電腦的連線有問題：{exc}") from None
+    return call
+
+
+@remote
+def push(host, port):
+    """更新另一台電腦，回傳更新的檔案數；0 代表已經一樣。"""
+    raw, blobs = build_release()
+    with connect(host, port, {"cmd": "update", "release": raw.decode("utf-8")}) as sock:
+        need = recv_json(sock)["need"]
+        for digest in need:
+            send_bytes(sock, blobs[digest])
+        if need:
+            recv_json(sock)
+        return len(need)
+
+
+@remote
+def pull_logs(host, port):
+    """取回有變動的紀錄，回傳 (資料夾, 檔案數, 對方版本)。"""
+    folder = PULL_DIR / re.sub(r"[^0-9A-Za-z.-]", "_", host)
+    have = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            stat = path.stat()
+            name = path.relative_to(folder).as_posix()
+            have[name] = [stat.st_size, int(stat.st_mtime)]
+
+    with connect(host, port, {"cmd": "logs", "have": have}) as sock:
+        reply = recv_json(sock)
+        files = reply["files"]
+        for name, (_, mtime) in files.items():
+            data = recv_bytes(sock, LOG_LIMIT)
+            if not LOG_PATTERN.fullmatch(name):    # 不讓對方指定其他位置
+                raise UpdateError("對方傳來不允許的檔名")
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.utime(path, (mtime, mtime))
+        return folder, len(files), int(reply["version"])
+
+
+@remote
+def share_maps(host, port):
+    """把這台有、對方沒有的地圖路線傳過去，回傳對方新增的張數。要在 pull_logs 之後呼叫。"""
+    theirs = PULL_DIR / re.sub(r"[^0-9A-Za-z.-]", "_", host) / "maps"
+    known = known_titles(theirs)
+    maps = {}
+    for path in (BASE_DIR / "maps").glob("*.json"):
+        text = path.read_text(encoding="utf-8")
+        title = map_title(text)
+        if not (theirs / path.name).exists() and not any(
+            same_map(title, k) for k in known
+        ):
+            maps[path.name] = text
+    if not maps:
+        return 0
+    with connect(host, port, {"cmd": "maps", "maps": maps}) as sock:
+        return int(recv_json(sock)["added"])
+
+
+# ---------- 啟動器 ----------
+def message(text, error=False):
+    ctypes.windll.user32.MessageBoxW(None, text, TITLE, 0x10 if error else 0x40)
+
+
+def note(text):
+    """啟動器沒有視窗，把經過寫進紀錄檔。"""
+    path = BASE_DIR / "logs" / "updater.log"
+    path.parent.mkdir(exist_ok=True)
+    if path.is_file() and path.stat().st_size > 200_000:
+        path.unlink()
+    with path.open("a", encoding="utf-8") as file:
+        file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+
+
+def check_online():
+    """開小視窗檢查網路更新；沒網路或沒更新就直接繼續。"""
+    if not source_repo():
+        return
+
+    import tkinter as tk
+
+    window = tk.Tk()
+    window.title(TITLE)
+    window.geometry("300x80")
+    label = tk.Label(window, text="正在檢查更新…", font=("Microsoft JhengHei UI", 11))
+    label.pack(expand=True)
+    status = {"text": "正在檢查更新…", "done": False}
+
+    def work():
+        try:
+            if stage_online(lambda text: status.update(text=text)):
+                note("已下載新版本")
+        except (UpdateError, OSError, ValueError) as exc:
+            note(f"這次沒有更新：{exc}")
+        status["done"] = True
+
+    def tick():
+        label.config(text=status["text"])
+        if status["done"]:
+            window.destroy()
+        else:
+            window.after(100, tick)
+
+    threading.Thread(target=work, daemon=True).start()
+    tick()
+    window.mainloop()
+
+
+def run_tool():
+    """執行小工具並等它結束，回傳 (結束碼, 最後的錯誤訊息)。"""
+    process = subprocess.Popen(
+        [sys.executable, str(BASE_DIR / TOOL)], cwd=BASE_DIR,
+        stderr=subprocess.PIPE, env={**os.environ, "MAPLE_LAUNCHER": "1"},
+    )
+    tail = deque(maxlen=12)
+    for line in process.stderr:            # 持續讀掉，避免管線塞滿卡住小工具
+        tail.append(line.decode("utf-8", "replace").rstrip())
+    return process.wait(), "\n".join(tail)
+
+
+def launch():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    name = "maple_tool_" + sha256(str(BASE_DIR).lower().encode("utf-8"))[:16]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    lock = kernel32.CreateMutexW(None, False, name)   # noqa: F841 持有到程式結束
+
+    if ctypes.get_last_error() == 183:
+        message("小工具已經開著了。")
+        return
+
+    WORK_DIR.mkdir(exist_ok=True)
+    first = True
+
+    while True:
+        # 開發者電腦的檔案就是最新版，不能被線上版本蓋掉
+        if first and AUTO_CHECK and not is_developer() and not (STAGE_DIR / "release.json").is_file():
+            check_online()
+        first = False
+
+        if not is_developer():
+            try:
+                if apply_staged():
+                    note(f"已更新到 {version_text()}")
+            except (UpdateError, OSError) as exc:
+                note(f"更新沒有安裝：{exc}")
+
+        code, error = run_tool()
+
+        if code == RESTART:
+            continue
+
+        if code and read_json(STATE_FILE).get("pending") and not OK_FILE.exists():
+            note(f"新版本開不起來，退回上一版：{error}")
+            rollback()
+            message("新版本開不起來，已自動退回上一版。")
+            continue
+
+        if code:
+            note(f"小工具異常結束（{code}）：{error}")
+            message(f"小工具異常結束：\n\n{error[-600:]}", error=True)
+        return
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] in ("logs", "push", "maps"):
+        settings = read_json(BASE_DIR / "settings.json")
+        port = settings.get("NETWORK", {}).get("PORT", 47800) + REMOTE_PORT_OFFSET
+        try:
+            action = {"logs": pull_logs, "push": push, "maps": share_maps}[sys.argv[1]]
+            print(action(sys.argv[2], port))
+        except UpdateError as exc:
+            sys.exit(str(exc))
+    else:
+        launch()
+
+
+if __name__ == "__main__":
+    main()

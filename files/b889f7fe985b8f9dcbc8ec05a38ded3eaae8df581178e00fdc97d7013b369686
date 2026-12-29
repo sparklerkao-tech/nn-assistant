@@ -1,0 +1,66 @@
+# -*- coding: utf-8 -*-
+"""NN小助手的啟動器與一鍵更新。
+
+簽章、下載、安裝與失敗還原都沿用 updater.py，這裡只換成 NN小助手自己的檔案清單、
+發布位置與暫存資料夾，和舊小工具的更新互不影響。
+"""
+
+import os
+import subprocess
+import sys
+from subprocess import TimeoutExpired  # noqa: F401 給發布頁面判斷上傳逾時
+
+import updater
+from updater import (  # noqa: F401
+    RESTART, UpdateError, is_developer, make_installer, mark_ok, publish,
+    source_repo, stage_online, valid_repo, version_text,
+)
+
+BASE_DIR = updater.BASE_DIR
+
+updater.TITLE = "NN小助手"
+updater.TOOL = "nn_app.pyw"
+updater.AUTO_CHECK = False                 # 由客戶在程式裡按「更新」
+updater.REQUIRED = (
+    "nn_app.pyw", "nn_client.py", "nn_content.json", "nn_core.py", "nn_profile.py",
+    "nn_update.py", "nn_widgets.py", "qa_dual.py", "qa_runner.py", "updater.py",
+    "anchor.png", "best.pt", "item.pt", "啟動NN小助手.bat",
+)
+updater.FILES = (*updater.REQUIRED, "nn_source.json")
+updater.SOURCE_FILE = BASE_DIR / "nn_source.json"
+updater.VERSION_FILE = BASE_DIR / "nn_version.json"
+updater.SITE_DIR = updater.KEY_DIR / "nn_site"
+updater.WORK_DIR = BASE_DIR / "nn_update"
+updater.STAGE_DIR = updater.WORK_DIR / "staging"
+updater.BACKUP_DIR = updater.WORK_DIR / "backup"
+updater.STATE_FILE = updater.WORK_DIR / "state.json"
+updater.OK_FILE = updater.WORK_DIR / "ok"
+
+
+def new_version():
+    """線上有可以安裝的新版本時回傳版本號，否則回傳 0。"""
+    repo = source_repo()
+    if not repo or is_developer():         # 開發者電腦的檔案就是最新版
+        return 0
+    raw = updater.download(
+        updater.RAW_URL.format(repo=repo) + "release.json", updater.MAX_JSON
+    )
+    version = updater.open_release(raw)["version"]
+    skipped = updater.read_json(updater.STATE_FILE).get("bad")
+    return version if version > updater.installed_version() and version != skipped else 0
+
+
+def installed_text():
+    return version_text()
+
+
+def restart_code():
+    """回傳要結束的代碼；不是由啟動器開啟時，另外開一個啟動器來安裝。"""
+    if "MAPLE_LAUNCHER" in os.environ:
+        return RESTART
+    subprocess.Popen([sys.executable, str(BASE_DIR / "nn_update.py")], cwd=BASE_DIR)
+    return 0
+
+
+if __name__ == "__main__":
+    updater.launch()
