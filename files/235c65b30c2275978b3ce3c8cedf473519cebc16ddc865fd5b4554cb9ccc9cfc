@@ -14,6 +14,8 @@ import queue
 import sys
 import threading
 import time
+import json
+import urllib.request
 from collections import namedtuple
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -245,13 +247,29 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             log.warning("[安全] 還沒設定技能按鍵，不能開始")
             return
         if self.pause_event.is_set():
+            was_popup = self.paused_by_popup
+            if hasattr(self.vision, "window") and self.vision.window.activate():
+                log.info("[視窗] 已切回遊戲視窗")
+            else:
+                log.warning("[視窗] 找不到遊戲視窗，將等待視窗回到前景")
             self.human_reason = self.pause_reason = ""
             self.focus_seen = False
             self.missing = {"player": [None, 0], "map": [None, 0]}
             self.started = True
-            self.need_map = self.engine.library is not None
-            # 已經有起點就接續原本的路線；要換起點由介面的「重設起點」處理
-            self.paused_by_popup = self.home_x is not None
+            # 測謊恢復沿用目前已知的地圖與起點，不重新辨識地圖；一般手動恢復仍照原本流程確認。
+            self.need_map = self.engine.library is not None and not was_popup
+            if was_popup:
+                # 沿用目前已知的起點與座標，只退回路線上一個攻擊站，避免在原站繼續停留。
+                stations = self.route["stations"]
+                if len(stations) > 1:
+                    self.station = (self.station - 1) % len(stations)
+                    self.dwell_until = 0.0
+                    log.info(
+                        "[測謊] 恢復攻擊前退回上一站：%s",
+                        stations[self.station]["name"],
+                    )
+            # 讓 qa_runner.toggle_pause 知道這次是測謊恢復；它完成後會清掉旗標。
+            self.paused_by_popup = was_popup
         super().toggle_pause()
 
     def start_running(self):
@@ -286,11 +304,48 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             self.auto_pause(reason)
 
     def hold_for_human(self, frame, reason):
+        self.notify_verification(reason)
         self.human_reason = reason
         self.action, self.using = "等待人工處理", ""
         self.next_text = "處理完後按「繼續」"
         self.publish(force=True)
         super().hold_for_human(frame, reason)
+
+    def notify_verification(self, reason):
+        """測謊出現時以 Discord Webhook 回報；通知在背景送出，不阻塞核心。"""
+        safety = self.cfg.get("SAFETY", {})
+        if not safety.get("verification_discord_enabled", False):
+            return
+
+        webhook = str(safety.get("verification_discord_webhook", "")).strip()
+        if not webhook:
+            log.warning("[測謊] Discord 回報已開啟，但沒有設定 Webhook URL")
+            return
+
+        now = time.monotonic()
+        last = getattr(self, "_last_verification_notify", float("-inf"))
+        if now - last < 60.0:
+            return
+        self._last_verification_notify = now
+        payload = json.dumps({
+            "content": f"⚠️ NN小助手偵測到測謊／驗證視窗\n{reason}\n請立即人工確認遊戲畫面。"
+        }).encode("utf-8")
+
+        def send():
+            try:
+                request = urllib.request.Request(
+                    webhook,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5):
+                    pass
+                log.info("[測謊] Discord 回報已送出")
+            except Exception as exc:
+                log.warning("[測謊] Discord 回報失敗：%s", type(exc).__name__)
+
+        threading.Thread(target=send, name="discord-verification", daemon=True).start()
 
     def wait_for_game(self):
         """遊戲不在最前面時放開按鍵；依設定原地等待，或直接暫停。"""
@@ -984,6 +1039,10 @@ class NNLooter(MapGuard, dual.LooterRunner):
     # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
     def toggle_pause(self):
         if self.pause_event.is_set():
+            if hasattr(self.vision, "window") and self.vision.window.activate():
+                log.info("[視窗] 已切回遊戲視窗")
+            else:
+                log.warning("[視窗] 找不到遊戲視窗，將等待視窗回到前景")
             if self.engine.locked:
                 log.warning("[安全] 還沒設定技能按鍵，不能開始")
                 return

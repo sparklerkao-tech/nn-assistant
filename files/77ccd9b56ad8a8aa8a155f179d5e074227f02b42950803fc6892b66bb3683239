@@ -168,6 +168,8 @@ def default_profile():
             "player_seconds": 10.0,
             "map_pause": True,
             "map_seconds": 10.0,
+            "verification_discord_enabled": False,
+            "verification_discord_webhook": "",
         },
         "link": bool(old["NETWORK"]["ENABLED"]),
         "save_samples": bool(old["SAVE_ELITE_SAMPLES"]),
@@ -227,6 +229,17 @@ def problems(profile):
         out.append("撿物鍵間隔不能小於 0.03 秒")
     if not 1 <= tuning["ITEM_POSITION_SAMPLES"] <= 9:
         out.append("撿物座標平滑幀數必須介於 1～9")
+
+    safety = profile["safety"]
+    if safety.get("verification_discord_enabled"):
+        webhook = safety.get("verification_discord_webhook", "").strip()
+        if not webhook:
+            out.append("已開啟測謊 Discord 回報，但尚未填入 Webhook URL")
+        elif not webhook.startswith((
+            "https://discord.com/api/webhooks/",
+            "https://discordapp.com/api/webhooks/",
+        )):
+            out.append("測謊 Discord Webhook URL 格式不正確")
 
     used = {}
     keys = [("範圍技能", profile["keys"]["area"]), ("單體技能", profile["keys"]["single"])]

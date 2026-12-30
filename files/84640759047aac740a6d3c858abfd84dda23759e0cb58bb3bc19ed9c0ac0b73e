@@ -351,6 +351,18 @@ class GameWindow:
             and user32.GetForegroundWindow() == self.hwnd
         )
 
+    def activate(self):
+        """把遊戲視窗切到前景，回傳是否找到遊戲視窗。"""
+        if self.hwnd is None:
+            self.find()
+        if self.hwnd is None:
+            return False
+
+        if user32.IsIconic(self.hwnd):
+            user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(self.hwnd)
+        return True
+
 
 class WindowVision(qa.Vision):
     """擷取遊戲所在的整個螢幕（YOLO 的輸入維持不變），並記錄視窗在畫面中的範圍。"""
@@ -971,7 +983,8 @@ class AttackerRunner(qa.QARunner):
             ):
                 self.buffs.mark_cast(i, verified=False)   # 自己的同一個技能也重新計時
 
-        self.wait(LooterRunner.CAST_DELAY)
+        # 技能按下後不必固定停滿 1 秒；對方會用圖示確認，未成功仍會重試。
+        self.wait(0.5)
 
     def handle_verification(self, frame, score):
         self.hold_for_human(frame, f"偵測到驗證彈窗（相似度 {score:.2f}）")
@@ -2406,10 +2419,10 @@ class HelpWatch:
     主攻手有回應（沒在打菁英怪、沒暫停）才會過去；到旁邊後送出 ready 請他施放。
     """
 
-    INTERVAL = 1.0
-    MISSING_CHECKS = 3
-    SEND_INTERVAL = 0.5
-    STALE = 5.0                            # 主攻手多久沒回應就先回去撿物
+    INTERVAL = 0.5
+    MISSING_CHECKS = 2                    # 約 1 秒確認消失，仍保留一次防閃爍
+    SEND_INTERVAL = 0.25
+    STALE = 3.0                            # 主攻手多久沒回應就先回去撿物
 
     def __init__(self, cfg, settings, node, vision):
         self.node = node
@@ -2527,8 +2540,8 @@ class LooterRunner:
     SWING_TIME = 0.7                       # 側跳時按住方向鍵的秒數
     SWING_TIMEOUT = 1.5                    # 側跳落地後還沒抓到就換下一次
     CAST_TRIES = 3
-    CONFIRM_DELAY = 0.6
-    CONFIRM_TIME = 2.5
+    CONFIRM_DELAY = 0.25
+    CONFIRM_TIME = 1.5
     REQUEST_STALE = 8.0                    # 這麼久沒收到主攻手重送就放棄
     WALK_TIMEOUT = 15.0
     CLEAR_TIME = 1.0                       # 連續幾秒沒看到道具才算這層撿完
@@ -4198,7 +4211,7 @@ class LooterRunner:
                 self.fail_shot("cannot reach attacker", (item["x"], item["y"]))
                 return False
 
-            self.wait(0.2)
+            self.wait(0.05)
             log.info("[連動] 施放 %s", name)
             self.keys.tap(self.buffs[name]["key"], 0.12)
             self.wait(self.CONFIRM_DELAY)
@@ -4206,7 +4219,7 @@ class LooterRunner:
 
             while time.monotonic() < deadline:
                 self.node.send("BUFF_CHECK", skill=name, req=req)
-                self.wait(0.25)
+                self.wait(0.1)
                 if req in self.confirmed:
                     return True
 

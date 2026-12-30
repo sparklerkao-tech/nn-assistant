@@ -121,7 +121,9 @@
     "player_pause": true,
     "player_seconds": 10.0,
     "map_pause": true,
-    "map_seconds": 10.0
+    "map_seconds": 10.0,
+    "verification_discord_enabled": false,
+    "verification_discord_webhook": ""
    },
    "link": false,
    "save_samples": false,
