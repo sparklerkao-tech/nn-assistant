@@ -45,6 +45,7 @@ SETTINGS_FILE = BASE_DIR / "settings.json"
 MAPS_DIR = BASE_DIR / "maps"
 LOG_FILE = LOG_DIR / "run.log"
 RELOAD_FILE = LOG_DIR / "reload.json"
+REMOTE_RL_STATUS = LOG_DIR / "remote_rl_status.json"
 RELOAD_EXIT_CODE = 75
 
 
@@ -833,6 +834,9 @@ class SupportBuffWatch:
         checks = set()
 
         for msg in self.node.poll():
+            if msg["type"] == "RL_STATUS":
+                self.save_remote_rl_status(msg)
+                continue
             name = msg.get("skill")
             if msg["type"] == "REQUEST_HELP":
                 self.answer_help(frame, msg)
@@ -898,6 +902,27 @@ class SupportBuffWatch:
                 "REQUEST_BUFF", skill=name, req=self.request[name],
                 x=self.pos[0], y=self.pos[1],
             )
+
+    @staticmethod
+    def save_remote_rl_status(msg):
+        status = {
+            "received_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "looter",
+            "loot_updates": int(msg.get("loot_updates", 0)),
+            "loot_states": int(msg.get("loot_states", 0)),
+            "loot_best_q": float(msg.get("loot_best_q", 0.0)),
+        }
+        try:
+            LOG_DIR.mkdir(exist_ok=True)
+            temp = REMOTE_RL_STATUS.with_suffix(".tmp")
+            temp.write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(temp, REMOTE_RL_STATUS)
+            log.info(
+                "[RL-遠端撿物] 更新 #%d、狀態 %d、最高 Q %.3f",
+                status["loot_updates"], status["loot_states"], status["loot_best_q"],
+            )
+        except OSError as exc:
+            log.warning("[RL-遠端撿物] 狀態儲存失敗：%s", exc)
 
 
 class AttackerRunner(qa.QARunner):
@@ -2036,7 +2061,7 @@ class LootPolicy:
 
     ACTIONS = ("left", "stop", "right", "jump")
 
-    def __init__(self, path=None, alpha=0.22, gamma=0.90, epsilon=0.08):
+    def __init__(self, path=None, alpha=0.22, gamma=0.90, epsilon=0.03):
         self.path = path or LOG_DIR / "loot_q.json"
         self.alpha, self.gamma, self.epsilon = alpha, gamma, epsilon
         self.q = {}
@@ -2063,9 +2088,14 @@ class LootPolicy:
 
     def choose(self, state, allow_jump=False):
         legal = self.ACTIONS if allow_jump else self.ACTIONS[:3]
+        values = self.values(state)
+        direction = int(state.split(":", 1)[0])
+        baseline = {-1: "left", 0: "stop", 1: "right"}[direction]
+        # 新狀態的 Q 值都為 0；先沿用幾何方向，避免冷啟動時固定選 left。
+        if max(values[action] for action in legal) < 0.20:
+            return baseline
         if random.random() < self.epsilon:
             return random.choice(legal)
-        values = self.values(state)
         return max(legal, key=lambda action: values[action])
 
     def update(self, state, action, reward, next_state=None, done=False):
@@ -2074,6 +2104,11 @@ class LootPolicy:
         future = 0.0 if done else max(self.values(next_state).values())
         values[action] = old + self.alpha * (reward + self.gamma * future - old)
         self.updates += 1
+        if self.updates % 10 == 0:
+            log.info(
+                "[RL-撿物] 更新 #%d：動作=%s 獎勵=%.2f Q=%.3f",
+                self.updates, action, reward, values[action],
+            )
         if self.updates % 10 == 0 or done:
             self.save()
 
@@ -2555,6 +2590,7 @@ class LooterRunner:
         self.last_shot = float("-inf")
         self.state = None
         self.test_climb = False
+        self.next_rl_report = 0.0
         self.exit_side = {}                # 每條繩子到頂後往哪一側走
         self.rope_top = {}                 # 每條繩子爬到過的最高處
         self.visited = {}                  # 每個平台上次撿完的時間
@@ -2723,6 +2759,7 @@ class LooterRunner:
             self.record_rope()
 
         self.poll_link()
+        self.report_rl_status()
 
         if self.requests and not self.busy:
             raise BuffRequested
@@ -2734,6 +2771,22 @@ class LooterRunner:
             self.help.ask()
             if not self.busy and self.help.where() is not None:
                 raise HelpReady
+
+    def report_rl_status(self):
+        if self.node is None or not self.node.connected:
+            return
+        now = time.monotonic()
+        if now < self.next_rl_report:
+            return
+        self.next_rl_report = now + 10.0
+        policy = self.policy
+        values = [value for row in policy.q.values() for value in row.values()] if policy else []
+        self.node.send(
+            "RL_STATUS",
+            loot_updates=policy.updates if policy else 0,
+            loot_states=len(policy.q) if policy else 0,
+            loot_best_q=max(values, default=0.0),
+        )
 
     def observe(self):
         """擷取畫面、檢查驗證視窗並更新小地圖座標（讀不到時 self.pos 為 None）。"""

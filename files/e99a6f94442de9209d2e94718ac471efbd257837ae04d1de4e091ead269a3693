@@ -189,7 +189,7 @@ def check_code(name, data):
             raise UpdateError(f"{name} 有語法錯誤，不能更新：{exc}") from None
 
 
-def build_release():
+def build_release(notes=""):
     """把目前的程式做成更新檔，回傳 (簽章過的 JSON, {雜湊: 內容})。"""
     files = current_files()
     for name in REQUIRED:
@@ -201,6 +201,7 @@ def build_release():
 
     manifest = json.dumps({
         "version": int(time.strftime("%Y%m%d%H%M%S", time.gmtime())),
+        "notes": str(notes).strip()[:5000],
         "files": {n: [sha256(d), len(d)] for n, d in files.items()},
     }, ensure_ascii=False)
     signature = sign(b"maple-release\n" + manifest.encode("utf-8"))
@@ -218,6 +219,8 @@ def open_release(raw):
 
         manifest = json.loads(text)
         int(manifest["version"])
+        if not isinstance(manifest.get("notes", ""), str) or len(manifest.get("notes", "")) > 5000:
+            raise UpdateError("更新說明格式不正確")
         for name, (digest, size) in manifest["files"].items():
             if not (
                 allowed(name) and re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -426,7 +429,7 @@ def git(*args, check=True):
     return done.returncode == 0
 
 
-def publish(repo):
+def publish(repo, notes=""):
     """把目前的程式發佈到公開的 GitHub 儲存庫，回傳版本號。"""
     if not valid_repo(repo):
         raise UpdateError("GitHub 儲存庫格式是「帳號/名稱」")
@@ -434,7 +437,7 @@ def publish(repo):
         raise UpdateError("這台電腦沒有簽章金鑰，不能發佈更新")
 
     SOURCE_FILE.write_text(json.dumps({"repo": repo}), encoding="utf-8")
-    raw, blobs = build_release()
+    raw, blobs = build_release(notes)
     url = f"https://github.com/{repo}.git"
     if SITE_DIR.is_dir():
         shutil.rmtree(SITE_DIR, onexc=force_remove)

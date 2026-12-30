@@ -335,7 +335,7 @@ class ClientWindow(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(100)
         self.tick()
-        self.in_background("check", updates.new_version)
+        self.in_background("check", updates.new_release)
 
     def build(self):
         box = QVBoxLayout(self)
@@ -506,7 +506,9 @@ class ClientWindow(QWidget):
 
     def finish_job(self, kind, result):
         if kind == "check":
-            if isinstance(result, int) and result:
+            if isinstance(result, dict) and result:
+                notes = result.get("notes", "").strip()
+                self.update_text.setText("有新版本" + (f"\n{notes}" if notes else ""))
                 self.update_bar.show()
         elif result is True:
             self.update_text.setText("正在重新啟動…")

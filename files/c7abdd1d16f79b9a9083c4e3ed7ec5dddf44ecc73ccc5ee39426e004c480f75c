@@ -955,6 +955,11 @@ class CombatPolicy:
         future = 0.0 if done else max(self.values(next_state).values())
         values[action] = old + self.alpha * (reward + self.gamma * future - old)
         self.updates += 1
+        if self.updates % 10 == 0:
+            log.info(
+                "[RL-打怪] 更新 #%d：動作=%s 獎勵=%.2f Q=%.3f",
+                self.updates, action, reward, values[action],
+            )
         if self.updates % 10 == 0 or done:
             self.save()
 

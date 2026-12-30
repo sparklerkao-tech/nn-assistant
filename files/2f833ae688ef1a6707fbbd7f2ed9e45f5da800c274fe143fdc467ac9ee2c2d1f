@@ -37,17 +37,24 @@ updater.STATE_FILE = updater.WORK_DIR / "state.json"
 updater.OK_FILE = updater.WORK_DIR / "ok"
 
 
-def new_version():
-    """線上有可以安裝的新版本時回傳版本號，否則回傳 0。"""
+def new_release():
+    """線上有可以安裝的新版本時回傳 manifest，否則回傳 0。"""
     repo = source_repo()
     if not repo or is_developer():         # 開發者電腦的檔案就是最新版
         return 0
     raw = updater.download(
         updater.RAW_URL.format(repo=repo) + "release.json", updater.MAX_JSON
     )
-    version = updater.open_release(raw)["version"]
+    manifest = updater.open_release(raw)
+    version = manifest["version"]
     skipped = updater.read_json(updater.STATE_FILE).get("bad")
-    return version if version > updater.installed_version() and version != skipped else 0
+    return manifest if version > updater.installed_version() and version != skipped else 0
+
+
+def new_version():
+    """相容舊呼叫者：線上有新版時回傳版本號，否則回傳 0。"""
+    release = new_release()
+    return release.get("version", 0) if isinstance(release, dict) else release
 
 
 def installed_text():
