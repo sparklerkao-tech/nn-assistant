@@ -37,19 +37,15 @@
     "pause": "f10",
     "exit": "f12"
    },
-   "job": "主教",
+   "job": "英雄",
    "attack": {
     "area": {
-     "name": "天怒組合技",
-     "icon": ""
+     "name": "虎咆嘯",
+     "icon": "ui_templates/hero_tiger.png"
     },
     "single": {
-     "name": "天箭",
-     "icon": ""
-    },
-    "mount": {
-     "name": "解除騎寵",
-     "icon": "ui_templates/mount.png"
+     "name": "無雙劍舞-改",
+     "icon": "ui_templates/hero_blade.png"
     }
    },
    "keys": {
@@ -447,6 +443,18 @@
      "ally": false
     },
     {
+     "name": "500%經驗加成",
+     "enabled": true,
+     "key": "9",
+     "duration": 900.0,
+     "cooldown": 0.0,
+     "lead": 0.0,
+     "icon": "ui_templates/icon_1798619866110.png",
+     "picture": "",
+     "when": "keep",
+     "ally": false
+    },
+    {
      "name": "自身強化",
      "enabled": false,
      "key": "1",
@@ -535,6 +543,18 @@
      "picture": "ui_templates/bishop_magic.png",
      "when": "keep",
      "ally": false
+    },
+    {
+     "name": "500%經驗加成",
+     "enabled": true,
+     "key": "9",
+     "duration": 900.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/icon_1798619866110.png",
+     "picture": "",
+     "when": "keep",
+     "ally": false
     }
    ]
   },
@@ -553,7 +573,20 @@
      "icon": "ui_templates/mount.png"
     }
    },
-   "skills": []
+   "skills": [
+    {
+     "name": "500%經驗加成",
+     "enabled": true,
+     "key": "9",
+     "duration": 900.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/icon_1798619866110.png",
+     "picture": "",
+     "when": "keep",
+     "ally": false
+    }
+   ]
   }
  },
  "team": {

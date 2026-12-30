@@ -595,15 +595,23 @@ def write_content(maps, team, jobs):
 
 
 def load_content():
-    """讀取發布的內容；有問題時直接報錯，讓啟動器退回上一版。"""
+    """讀取內容；職業技能以 nn_jobs.json 為唯一來源。
+
+    nn_content.json 仍保留作為發布包的 fallback，但開發版若同時有
+    nn_jobs.json，就以它覆蓋職業技能，避免新增技能只出現在其中一份檔案。
+    """
     data = json.loads(CONTENT_FILE.read_text(encoding="utf-8"))
     maps = [normalize(item) for item in data["maps"]]
     if not maps:
         raise ValueError("沒有任何地圖")
     for item in maps:
         dual.MapBook.decode(item["title"])  # 沒有名稱圖樣就無法辨識地圖
+    # 開發版的職業設定由 nn_jobs.json 統一管理；客戶端若沒有它，
+    # 才退回發布內容中的 jobs。
+    job_defs = dict(data["jobs"])
+    job_defs.update(load_jobs())
     jobs = {}
-    for name, job in data["jobs"].items():
+    for name, job in job_defs.items():
         checked = normalize({**maps[0], "job": name, **job})
         jobs[name] = {"attack": checked["attack"], "skills": checked["skills"]}
     return {"maps": maps, "jobs": jobs, "team": normalize_team(data["team"])}

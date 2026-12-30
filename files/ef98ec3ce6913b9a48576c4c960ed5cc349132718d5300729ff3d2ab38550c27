@@ -2059,7 +2059,7 @@ class LootScore:
 class LootPolicy:
     """撿物移動的表格式 Q-learning；YOLO 只提供觀察，不負責決策。"""
 
-    ACTIONS = ("left", "stop", "right", "jump")
+    ACTIONS = ("left", "stop", "right", "jump", "teleport")
 
     def __init__(self, path=None, alpha=0.22, gamma=0.90, epsilon=0.03):
         self.path = path or LOG_DIR / "loot_q.json"
@@ -2084,15 +2084,32 @@ class LootPolicy:
         return f"{direction}:{distance}:{speed}:{int(visible)}:{int(stuck)}:{int(near)}"
 
     def values(self, state):
-        return self.q.setdefault(state, {action: 0.0 for action in self.ACTIONS})
+        values = self.q.setdefault(state, {})
+        # 舊版 Q 表沒有 teleport，載入後自動補欄位。
+        for action in self.ACTIONS:
+            values.setdefault(action, 0.0)
+        return values
 
-    def choose(self, state, allow_jump=False):
-        legal = self.ACTIONS if allow_jump else self.ACTIONS[:3]
+    def choose(self, state, allow_jump=False, allow_teleport=False):
+        legal = list(self.ACTIONS[:3])
+        if allow_jump:
+            legal.append("jump")
+        if allow_teleport:
+            legal.append("teleport")
         values = self.values(state)
         direction = int(state.split(":", 1)[0])
         baseline = {-1: "left", 0: "stop", 1: "right"}[direction]
+        distance = int(state.split(":")[1])
+        stuck = int(state.split(":")[4])
         # 新狀態的 Q 值都為 0；先沿用幾何方向，避免冷啟動時固定選 left。
         if max(values[action] for action in legal) < 0.20:
+            # 遠距離或卡住時給瞬移少量探索機會，讓它有機會學到瞬移的價值。
+            if (
+                "teleport" in legal
+                and (distance >= 4 or stuck >= 1)
+                and random.random() < 0.15
+            ):
+                return "teleport"
             return baseline
         if random.random() < self.epsilon:
             return random.choice(legal)
@@ -2527,6 +2544,8 @@ class LooterRunner:
     PATROL_SECONDS = 180                   # 任何繩子超過這麼久沒爬，就優先去巡一次
     STUCK_TIME = 0.6                       # 按住方向鍵多久沒動就重新按
     STUCK_TRIES = 5                        # 連續幾次都沒動才算走不到
+    TELEPORT_MIN_DISTANCE = 180            # 距離太近不瞬移，避免越過道具
+    TELEPORT_COOLDOWN = 1.2
 
     def __init__(self, cfg, settings, node):
         self.options = {
@@ -2581,6 +2600,7 @@ class LooterRunner:
         self.last_tick = time.monotonic()
         self.pick_count = 0                # 遊戲訊息確認撿到的數量
         self.no_message = 0                # 連續幾次到了位置卻沒有撿取訊息
+        self.last_loot_teleport = float("-inf")
         self.trip = False                  # 正要去別的平台撿書
         self.patrolling = False
         self.started = time.monotonic()
@@ -3762,8 +3782,16 @@ class LooterRunner:
                     return finish("picked", world, 10.0)
                 else:
                     if self.policy is not None:
+                        allow_teleport = (
+                            bool(self.teleport)
+                            and not near_target
+                            and now - self.last_loot_teleport >= self.TELEPORT_COOLDOWN
+                            and (distance >= self.TELEPORT_MIN_DISTANCE or stuck >= 1)
+                        )
                         previous_action = self.policy.choose(
-                            state, allow_jump=stuck >= 2
+                            state,
+                            allow_jump=stuck >= 2,
+                            allow_teleport=allow_teleport,
                         )
                     else:
                         previous_action = "right" if dx > 0 else "left"
@@ -3773,6 +3801,17 @@ class LooterRunner:
                     elif previous_action == "jump":
                         self.keys.tap(self.jump)
                         self.keys.walk(1 if dx > 0 else -1)
+                    elif previous_action == "teleport":
+                        stuck_before = stuck
+                        self.keys.walk(0)
+                        self.keys.tap(self.teleport, 0.08)
+                        self.last_loot_teleport = now
+                        last_change = now
+                        stuck = 0
+                        log.info(
+                            "[RL-撿物] 嘗試瞬移：距離 %.0f px、卡住 %d 次",
+                            distance, stuck_before,
+                        )
                     else:
                         self.keys.walk(1 if previous_action == "right" else -1)
 
