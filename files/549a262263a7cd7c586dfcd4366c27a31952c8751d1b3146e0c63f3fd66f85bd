@@ -1005,6 +1005,16 @@ class QARunner:
         self.combat_policy = (
             CombatPolicy() if cfg.get("COMBAT_RL_ENABLED", True) else None
         )
+        if self.combat_policy is not None:
+            # 啟動時就建立檔案，避免使用者無法分辨「尚未學習」與「沒有啟用」。
+            self.combat_policy.save()
+            log.info(
+                "[RL-打怪] 已啟用：Q 表 %s，目前更新 %d 次",
+                self.combat_policy.path,
+                self.combat_policy.updates,
+            )
+        else:
+            log.warning("[RL-打怪] 未啟用：COMBAT_RL_ENABLED=False")
         self.combat_transition = None
         self.combat_target_hits = 0
         self.rehome_event = threading.Event()
