@@ -136,6 +136,7 @@ def default_profile():
             "lost_seconds": 1.5,
             "reposition_delay": 0.5,
             "confidence": old["ELITE_CONF_THRESHOLD"],
+            "combat_rl_enabled": bool(old.get("COMBAT_RL_ENABLED", True)),
         },
         "loot_tuning": {
             "PICKUP_RANGE_PX": int(old["LOOTER"]["PICKUP_RANGE_PX"]),
@@ -860,6 +861,7 @@ def core_config(profile):
         "ELITE_CONF_THRESHOLD": strategy["confidence"],
         "ELITE_LOST_SECONDS": strategy["lost_seconds"],
         "REPOSITION_DELAY": strategy["reposition_delay"],
+        "COMBAT_RL_ENABLED": strategy["combat_rl_enabled"],
         "SAVE_ELITE_SAMPLES": profile["save_samples"],
         "LOOT_TUNING": copy.deepcopy(profile["loot_tuning"]),
         "SAFETY": dict(safety),
