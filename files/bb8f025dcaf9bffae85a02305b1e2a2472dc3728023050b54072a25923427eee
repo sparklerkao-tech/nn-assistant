@@ -133,7 +133,7 @@ def default_profile():
             "release_range": cfg["ATTACK_RELEASE_PX"],
             "turn_min": cfg["TURN_MIN_PX"],
             "confirm_frames": cfg["ELITE_CONFIRM_FRAMES"],
-            "lost_seconds": 0.3,
+            "lost_seconds": 1.0,
             "reposition_delay": 0.5,
             "confidence": old["ELITE_CONF_THRESHOLD"],
             "combat_rl_enabled": bool(old.get("COMBAT_RL_ENABLED", True)),
@@ -168,8 +168,6 @@ def default_profile():
             "player_seconds": 10.0,
             "map_pause": True,
             "map_seconds": 10.0,
-            "verification_discord_enabled": False,
-            "verification_discord_webhook": "",
         },
         "link": bool(old["NETWORK"]["ENABLED"]),
         "save_samples": bool(old["SAVE_ELITE_SAMPLES"]),
@@ -230,17 +228,6 @@ def problems(profile):
     if not 1 <= tuning["ITEM_POSITION_SAMPLES"] <= 9:
         out.append("撿物座標平滑幀數必須介於 1～9")
 
-    safety = profile["safety"]
-    if safety.get("verification_discord_enabled"):
-        webhook = safety.get("verification_discord_webhook", "").strip()
-        if not webhook:
-            out.append("已開啟測謊 Discord 回報，但尚未填入 Webhook URL")
-        elif not webhook.startswith((
-            "https://discord.com/api/webhooks/",
-            "https://discordapp.com/api/webhooks/",
-        )):
-            out.append("測謊 Discord Webhook URL 格式不正確")
-
     used = {}
     keys = [("範圍技能", profile["keys"]["area"]), ("單體技能", profile["keys"]["single"])]
     if MOUNT in profile["attack"]:
@@ -300,6 +287,8 @@ def normalize(data):
     """補上缺少的欄位，讓舊版設定檔也能使用；內容不合法時丟出 ValueError。"""
     try:
         out = dual.merge(default_profile(), data)
+        for name in ("enabled", "webhook"):    # 通知網址只存在本機，不能跟著地圖發布
+            out["safety"].pop(f"verification_discord_{name}", None)
         blank = station("站點", 0)
         out["routes"] = [
             {
@@ -662,7 +651,24 @@ def default_user():
         "character": "",
         "link": {"on": False, "code": 1, "ip": ""},
         "keys": {ATTACK: {}, LOOT: {}},
+        "discord": {"on": False, "webhook": ""},    # 只存在這台電腦，不會發布
     }
+
+
+def discord_problem(discord):
+    url = discord["webhook"].strip()
+    if discord["on"] and not url.startswith((
+        "https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/",
+    )):
+        return "Discord 通知已開啟，請貼上正確的 Webhook 網址"
+    return ""
+
+
+def save_discord(**changes):
+    """開發者版的設定頁使用；其他個人設定維持不變。"""
+    user = load_user()
+    user["discord"].update(changes)
+    save_user(user)
 
 
 def loot_job(content, user):
@@ -719,6 +725,8 @@ def load_user():
             "on": bool(link["on"]), "ip": str(link["ip"]),
             "code": min(PAIR_CODES, max(1, int(link["code"]))),
         }
+        discord = user["discord"]
+        user["discord"] = {"on": bool(discord["on"]), "webhook": str(discord["webhook"])}
         if user["mode"] not in (ATTACK, LOOT):
             user["mode"] = ATTACK
         return user
@@ -780,7 +788,7 @@ def user_problem(content, user):
             ipaddress.IPv4Address(user["link"]["ip"].strip())
         except ValueError:
             return "另一台的 IP 格式不正確，例如 192.168.1.20；不確定可以留空"
-    return ""
+    return discord_problem(user["discord"])
 
 
 def client_maps(content, user):

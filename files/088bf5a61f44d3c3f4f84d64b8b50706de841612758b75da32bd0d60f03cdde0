@@ -29,11 +29,6 @@ CONFIG = {
     "HOTKEY_PAUSE": "f10",
     "HOTKEY_EXIT": "f12",
     "START_PAUSED": True,
-    "COMBAT_RL_ENABLED": True,
-    # 留空時統計除 player / elite_target 外的 YOLO 物件；
-    # 若模型有明確普通怪類別，可填入例如 ("mob", "monster")。
-    "COMBAT_MOB_LABELS": (),
-    "COMBAT_MOB_CLEAR_REWARD": 2.0,
 
     "MONITOR_INDEX": 1,
     "CAPTURE_REGION": None,
@@ -461,24 +456,6 @@ class Detector:
         log.info("YOLO 模型載入完成：%s", path.name)
         log.info("模型辨識類別：%s", self.model.names)
 
-        known_labels = set(self.model.names.values())
-        mob_labels = set(cfg.get("COMBAT_MOB_LABELS", ()))
-        inferred_mobs = known_labels - {
-            cfg["CLASS_PLAYER"], cfg["CLASS_ELITE"]
-        }
-        if not mob_labels and not inferred_mobs:
-            log.warning(
-                "[RL-打怪] 模型沒有普通怪類別（目前只有 %s）；"
-                "範圍清怪獎勵會是 0，請先把普通怪加入 YOLO 訓練",
-                ", ".join(sorted(known_labels)),
-            )
-        elif mob_labels and not (mob_labels & known_labels):
-            log.warning(
-                "[RL-打怪] COMBAT_MOB_LABELS=%s 不在模型類別 %s，"
-                "範圍清怪獎勵會是 0",
-                sorted(mob_labels), sorted(known_labels),
-            )
-
         for name in (cfg["CLASS_PLAYER"], cfg["CLASS_ELITE"]):
             if name not in self.model.names.values():
                 raise ValueError(
@@ -848,17 +825,30 @@ class BuffManager:
         for i, skill in enumerate(self.skills):
             if (
                 self.active[i]
-                and self.missing[i] >= self.cfg["BUFF_MISSING_CHECKS"]
+                and self.missing[i] >= self.missing_needed(i)
             ):
                 log.info("[輔助] %s 圖示消失，準備補放", skill["name"])
                 self.active[i] = False
-                self.expires[i] = None
+                if not self.is_item(i):    # 道具保留到期時間，用來判斷是不是真的結束
+                    self.expires[i] = None
                 self.no_early[i] = False
                 self.dark[i] = 0
 
     def lead(self, index):
         """提前幾秒重放；技能可各自設定 lead，沒有就用共用值。"""
         return self.skills[index].get("lead", self.cfg["BUFF_RECAST_LEAD"])
+
+    def is_item(self, index):
+        """提前秒數設為 0 的技能當作消耗道具：效果結束才用，而且一次只按一下。"""
+        return self.lead(index) == 0
+
+    def missing_needed(self, index):
+        """圖示連續幾次不見才算消失；道具還沒到期時多看幾次，避免被遮住就浪費一個。"""
+        usual = self.cfg["BUFF_MISSING_CHECKS"]
+        expires = self.expires[index]
+        if self.is_item(index) and (expires is None or time.monotonic() < expires - 5):
+            return max(usual, 10)
+        return usual
 
     def ending(self, index, now):
         expires = self.expires[index]
@@ -868,7 +858,7 @@ class BuffManager:
         )
 
     def due_early(self, index, now):
-        if not self.active[index] or self.no_early[index]:
+        if not self.active[index] or self.no_early[index] or self.is_item(index):
             return False
 
         expires = self.expires[index]
@@ -892,7 +882,7 @@ class BuffManager:
                 return i
 
             if (
-                self.missing[i] >= self.cfg["BUFF_MISSING_CHECKS"]
+                self.missing[i] >= self.missing_needed(i)
                 and now - self.cast_at[i] >= self.cfg["BUFF_RECAST_GAP"]
             ):
                 return i
@@ -915,6 +905,8 @@ class BuffManager:
         wait = min(
             60, self.cfg["BUFF_RETRY_WAIT"] * 2 ** self.failures[index]
         )
+        if self.is_item(index):            # 認不出圖示時不能一直按，否則會用光道具
+            wait = 60 if not self.failures[index] else self.skills[index]["duration"]
         self.failures[index] += 1
         self.next_try[index] = time.monotonic() + wait
         return wait
@@ -941,59 +933,83 @@ class BuffManager:
         return " ".join(f"{k}:{v}" for k, v in self.summary().items()) or "無"
 
 
-class CombatPolicy:
-    """主攻巡邏用的表格式 Q-learning；偵測與技能確認仍由規則控制。"""
+class Learner:
+    """從實際結果挑選做法；成績沒有明顯勝過原本的設定時，一律沿用原本的設定。
 
-    ACTIONS = ("left", "right")
+    每個情境（例如某張地圖的某一站）分開記錄各做法的平均成績與變動幅度。
+    """
 
-    def __init__(self, path=None, alpha=0.20, gamma=0.90, epsilon=0.08):
-        self.path = path or BASE_DIR / "logs" / "combat_q.json"
-        self.alpha, self.gamma, self.epsilon = alpha, gamma, epsilon
-        self.q = {}
+    EXPLORE = 0.25                         # 樣本還不夠時，多常嘗試其他做法
+    KEEP_TRYING = 0.05                     # 樣本足夠後，仍保留的嘗試機率
+    MIN_SAMPLES = 6                        # 每種做法至少要有幾次成績才會採用
+    WINDOW = 60                            # 只看最近約這麼多次，情況改變時能跟上
+    MARGIN = 1.5                           # 差距要超過誤差的幾倍才算明顯較好
+
+    def __init__(self, path):
+        self.path = path
+        self.data = {}                     # 情境 → 做法 → [次數, 平均, 變異數]
         self.updates = 0
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.q = {str(k): {str(a): float(v) for a, v in row.items()}
-                      for k, row in data.get("q", {}).items()}
-            self.updates = int(data.get("updates", 0))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.data = {
+                str(c): {str(a): [int(v[0]), float(v[1]), float(v[2])] for a, v in row.items()}
+                for c, row in saved["data"].items()
+            }
+            self.updates = int(saved["updates"])
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError) as exc:
-            log.warning("[RL-打怪] 無法讀取 Q 表，重新開始：%s", exc)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            self.data, self.updates = {}, 0
+            log.warning("[學習] 無法讀取 %s，重新開始：%s", path.name, exc)
 
-    def values(self, state):
-        return self.q.setdefault(state, {action: 0.0 for action in self.ACTIONS})
+    def best(self, context, arms, default):
+        """回傳 (做法, 比原本好多少)。"""
+        row = self.data.get(context, {})
+        base = row.get(default)
+        if base is None or base[0] < self.MIN_SAMPLES:
+            return default, 0.0
 
-    def choose(self, state, actions=None):
-        legal = tuple(actions or self.ACTIONS)
-        if random.random() < self.epsilon:
-            return random.choice(legal)
-        values = self.values(state)
-        return max(legal, key=lambda action: values[action])
+        choice = default, 0.0
+        for arm in arms:
+            stat = row.get(arm)
+            if arm == default or stat is None or stat[0] < self.MIN_SAMPLES:
+                continue
+            gain = stat[1] - base[1]
+            error = (stat[2] / stat[0] + base[2] / base[0]) ** 0.5
+            if gain > self.MARGIN * error and gain > choice[1]:
+                choice = arm, gain
+        return choice
 
-    def update(self, state, action, reward, next_state=None, done=False):
-        values = self.values(state)
-        old = values[action]
-        future = 0.0 if done else max(self.values(next_state).values())
-        values[action] = old + self.alpha * (reward + self.gamma * future - old)
+    def choose(self, context, arms, default):
+        row = self.data.get(context, {})
+        count = {arm: row.get(arm, (0,))[0] for arm in arms}
+        if count[default] < 3:             # 先知道原本的設定表現如何
+            return default
+
+        short = [arm for arm in arms if count[arm] < self.MIN_SAMPLES]
+        if random.random() < (self.EXPLORE if short else self.KEEP_TRYING):
+            return min(short, key=count.get) if short else random.choice(arms)
+        return self.best(context, arms, default)[0]
+
+    def record(self, context, arm, score):
+        stat = self.data.setdefault(context, {}).setdefault(arm, [0, 0.0, 0.0])
+        n = stat[0] = min(stat[0] + 1, self.WINDOW)
+        delta = score - stat[1]
+        stat[1] += delta / n
+        stat[2] = (1 - 1 / n) * (stat[2] + delta * delta / n)
         self.updates += 1
-        if self.updates % 10 == 0:
-            log.info(
-                "[RL-打怪] 更新 #%d：動作=%s 獎勵=%.2f Q=%.3f",
-                self.updates, action, reward, values[action],
-            )
-        if self.updates % 10 == 0 or done:
-            self.save()
+        self.save()
 
     def save(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix(".tmp")
-            temp.write_text(json.dumps({"updates": self.updates, "q": self.q},
-                                       ensure_ascii=False, indent=1), encoding="utf-8")
+            temp.write_text(json.dumps(
+                {"updates": self.updates, "data": self.data}, ensure_ascii=False, indent=1
+            ), encoding="utf-8")
             os.replace(temp, self.path)
         except OSError as exc:
-            log.warning("[RL-打怪] Q 表儲存失敗：%s", exc)
+            log.warning("[學習] %s 儲存失敗：%s", self.path.name, exc)
 
 
 class QARunner:
@@ -1024,25 +1040,6 @@ class QARunner:
         self.hold_left = 0
         self.side_steps = 1
         self.blind_offset = 0
-        self.combat_policy = (
-            CombatPolicy() if cfg.get("COMBAT_RL_ENABLED", True) else None
-        )
-        if self.combat_policy is not None:
-            # 啟動時就建立檔案，避免使用者無法分辨「尚未學習」與「沒有啟用」。
-            self.combat_policy.save()
-            log.info(
-                "[RL-打怪] 已啟用：Q 表 %s，目前更新 %d 次",
-                self.combat_policy.path,
-                self.combat_policy.updates,
-            )
-        else:
-            log.warning("[RL-打怪] 未啟用：COMBAT_RL_ENABLED=False")
-        self.combat_transition = None
-        self.combat_target_hits = 0
-        self.combat_mob_start = 0
-        self.combat_mob_min = 0
-        self.combat_mob_seen = False
-        self.last_combat_mob_count = 0
         self.rehome_event = threading.Event()
         self.paused_by_popup = False
 
@@ -1294,9 +1291,7 @@ class QARunner:
                     return max(0.1, deadline - time.monotonic())
 
                 if self.detector.model is not None:
-                    objects = self.look()
-                    self.observe_combat_mobs(objects)
-                    if self.update_elite(objects):
+                    if self.update_elite(self.look()):
                         return max(0, deadline - time.monotonic())
 
     def hold_single_skill(self):
@@ -1316,6 +1311,8 @@ class QARunner:
                 dx = self.elite_dx(objects)
 
                 if dx is None:
+                    if self.should_release():
+                        return
                     continue
 
                 if abs(dx) > self.cfg["ATTACK_RELEASE_PX"]:
@@ -1390,7 +1387,6 @@ class QARunner:
 
     def update_elite(self, objects):
         if self.has_elite(objects):
-            self.combat_target_hits += 1
             if not self.elite_active:
                 self.elite_active = self.confirm_elite()
             self.elite_lost = 0
@@ -1414,8 +1410,6 @@ class QARunner:
         return min((o["cx"] - player["cx"] for o in elites), key=abs)
 
     def handle_elite(self, objects):
-        # 找到菁英怪代表這個巡邏選擇有價值，回饋給上一個巡邏動作。
-        self.learn_combat(4.0, done=True)
         self.set_state(State.ELITE_COMBAT)
         dx = self.elite_dx(objects)
         if dx is None:
@@ -1449,7 +1443,9 @@ class QARunner:
             self.wait(skill["cast_delay"])
             return
 
-        total = self.cfg["BUFF_CAST_TRIES"]
+        item = self.buffs.is_item(index)
+        total = 1 if item else self.cfg["BUFF_CAST_TRIES"]
+        confirm = self.cfg["BUFF_CONFIRM_TIME"] * (2 if item else 1)
         early = self.buffs.active[index]
         was_bright = early and self.buffs.is_bright(index)
 
@@ -1458,7 +1454,7 @@ class QARunner:
             self.tap(key)
             pressed = time.monotonic()
 
-            while time.monotonic() - pressed < self.cfg["BUFF_CONFIRM_TIME"]:
+            while time.monotonic() - pressed < confirm:
                 self.wait(0.1)
                 self.buffs.update(self.vision.grab(), force=True)
 
@@ -1510,52 +1506,6 @@ class QARunner:
 
     STATIONS = (("原點", 0), ("左側", -1), ("原點", 0), ("右側", 1))
 
-    def combat_state(self):
-        return (
-            f"station:{self.station}:targets:{min(self.combat_target_hits, 3)}"
-            f":mobs:{min(self.combat_mob_start, 5)}"
-        )
-
-    def combat_mob_count(self, objects):
-        """估算範圍技能前後的普通怪數量，作為清怪獎勵代理。"""
-        labels = tuple(self.cfg.get("COMBAT_MOB_LABELS", ()))
-        ignored = {self.cfg["CLASS_PLAYER"], self.cfg["CLASS_ELITE"]}
-        if labels:
-            return sum(obj["label"] in labels for obj in objects)
-        return sum(obj["label"] not in ignored for obj in objects)
-
-    def observe_combat_mobs(self, objects):
-        count = self.combat_mob_count(objects)
-        self.combat_mob_seen |= count > 0
-        if self.combat_mob_min and count < self.combat_mob_min:
-            self.combat_mob_min = count
-        elif not self.combat_mob_min:
-            self.combat_mob_min = count
-        return count
-
-    def combat_clear_reward(self, elapsed):
-        cleared = max(0, self.combat_mob_start - self.combat_mob_min)
-        reward = cleared * float(self.cfg.get("COMBAT_MOB_CLEAR_REWARD", 2.0))
-        # 有看到目標但沒有清掉時給極小回饋，避免所有選擇永遠同分。
-        if self.combat_mob_seen and cleared == 0:
-            reward = -0.1
-        if cleared:
-            log.info(
-                "[RL-打怪] 範圍清怪：開始 %d、最低 %d、清除 %d、耗時 %.1f 秒、獎勵 %.2f",
-                self.combat_mob_start, self.combat_mob_min, cleared,
-                elapsed, reward,
-            )
-        return reward
-
-    def learn_combat(self, reward, done=True):
-        if self.combat_policy is None or self.combat_transition is None:
-            return
-        state, action = self.combat_transition
-        next_state = self.combat_state()
-        self.combat_policy.update(state, action, reward, next_state, done)
-        self.combat_transition = None
-        self.combat_target_hits = 0
-
     def update_home(self):
         if self.rehome_event.is_set():
             self.rehome_event.clear()
@@ -1585,26 +1535,14 @@ class QARunner:
             self.station = (self.station + 1) % total
             return
 
-        # 在原點：RL 從可用的左右巡邏站中選一個；沒有資料時仍可探索兩側。
-        candidates = []
-        for station in (1, 3):
+        # 在原點：先看輪到的那一側，次數為 0 就改去另一側；兩側都是 0 則留在原點
+        for ahead in (1, 3):
+            station = (self.station + ahead) % total
             side = "LEFT" if self.STATIONS[station][1] < 0 else "RIGHT"
             steps = random.randint(*self.cfg[f"PATROL_STEPS_{side}"])
             if steps:
-                candidates.append((station, side.lower()))
-        if candidates:
-            state = self.combat_state()
-            actions = [side for _, side in candidates]
-            action = (
-                self.combat_policy.choose(state, actions)
-                if self.combat_policy is not None else random.choice(actions)
-            )
-            self.station, self.side_steps = next(
-                (station, random.randint(*self.cfg[f"PATROL_STEPS_{side.upper()}"]))
-                for station, side in candidates if side == action
-            )
-            self.combat_transition = (state, action)
-            log.info("[RL-打怪] 選擇巡邏：%s", "左側" if action == "left" else "右側")
+                self.station, self.side_steps = station, steps
+                return
 
     def go_to_station(self):
         name, side = self.STATIONS[self.station]
@@ -1697,15 +1635,9 @@ class QARunner:
             *self.cfg["SIDE_SKILL_HOLD" if side else "AREA_SKILL_HOLD"]
         )
         log.info("[狀態1] %s：持續按住範圍技能 %.1f 秒", name, seconds)
-        self.combat_mob_start = self.last_combat_mob_count
-        self.combat_mob_min = self.combat_mob_start
-        self.combat_mob_seen = self.combat_mob_start > 0
-        started = time.monotonic()
         self.hold_left = 0
         self.hold_left = self.hold_area_skill(seconds)
         self.total_attacks += 1
-        reward = self.combat_clear_reward(time.monotonic() - started)
-        self.learn_combat(reward, done=True)
 
         if self.total_attacks % self.cfg["LOG_EVERY_N_ATTACKS"] == 0:
             log.info(
@@ -1721,7 +1653,6 @@ class QARunner:
 
     def step(self):
         objects = self.look()
-        self.last_combat_mob_count = self.observe_combat_mobs(objects)
         self.update_home()
 
         if self.update_elite(objects):

@@ -138,6 +138,16 @@ class SetupDialog(QDialog):
         self.link_menu.currentIndexChanged.connect(self.link_changed)
         self.code_menu.currentIndexChanged.connect(self.check)
 
+        discord = self.user["discord"]
+        self.discord_menu = self.choices((("關閉", False), ("開啟", True)), discord["on"])
+        box.addLayout(self.row("測謊時 Discord 通知", self.discord_menu))
+        self.webhook = QLineEdit(discord["webhook"])
+        self.webhook.setPlaceholderText("貼上 Discord Webhook 網址（只存在這台電腦）")
+        self.webhook.setVisible(discord["on"])
+        self.webhook.textChanged.connect(self.check)
+        box.addWidget(self.webhook)
+        self.discord_menu.currentIndexChanged.connect(self.discord_changed)
+
         self.problem = label("", "small", AMBER, wrap=True)
         box.addWidget(self.problem)
         line = QHBoxLayout()
@@ -248,7 +258,7 @@ class SetupDialog(QDialog):
                 )
         # 螢幕較矮時縮小清單，讓「完成」一定看得到
         room = self.screen().availableGeometry().height() - (
-            590 if self.user["link"]["on"] else 470
+            670 if self.user["link"]["on"] else 550
         )
         rows = len(slots) * 46 + (34 if picks else 12)
         self.area.setFixedHeight(min(rows, max(190, room)) if slots else 0)
@@ -283,6 +293,11 @@ class SetupDialog(QDialog):
         self.fill()
         self.adjustSize()
 
+    def discord_changed(self, *_):
+        self.webhook.setVisible(self.discord_menu.currentData())
+        self.check()
+        self.adjustSize()
+
     def check(self, *_):
         self.keys.update({s: menu.currentData() or "" for s, menu in self.menus.items()})
         for name, (slot, usual, elite, ally) in self.checks.items():
@@ -303,6 +318,9 @@ class SetupDialog(QDialog):
             on=self.link_menu.currentData(), code=self.code_menu.currentData(),
             ip=self.ip.text().strip(),
         )
+        self.user["discord"] = {
+            "on": self.discord_menu.currentData(), "webhook": self.webhook.text().strip(),
+        }
         problem = profiles.user_problem(self.content, self.user)
         self.problem.setText(problem)
         self.done_button.setEnabled(not problem)
@@ -360,7 +378,12 @@ class ClientWindow(QWidget):
         line.setContentsMargins(14, 8, 8, 8)
         self.update_text = label("有新版本")
         self.update_button = button("立即更新", self.update_now, "primary", keyboard=False)
+        self.release_notes = ""
+        self.notes_button = button(
+            "更新內容", lambda: self.warn(self.release_notes), keyboard=False
+        )
         line.addWidget(self.update_text, 1)
+        line.addWidget(self.notes_button)
         line.addWidget(self.update_button)
         self.update_bar.hide()
         box.addWidget(self.update_bar)
@@ -507,8 +530,8 @@ class ClientWindow(QWidget):
     def finish_job(self, kind, result):
         if kind == "check":
             if isinstance(result, dict) and result:
-                notes = result.get("notes", "").strip()
-                self.update_text.setText("有新版本" + (f"\n{notes}" if notes else ""))
+                self.release_notes = result.get("notes", "").strip()
+                self.notes_button.setVisible(bool(self.release_notes))
                 self.update_bar.show()
         elif result is True:
             self.update_text.setText("正在重新啟動…")

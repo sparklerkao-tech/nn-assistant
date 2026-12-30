@@ -7,6 +7,8 @@
 """
 
 import ctypes
+import hashlib
+import json
 import logging
 import logging.handlers
 import os
@@ -14,11 +16,13 @@ import queue
 import sys
 import threading
 import time
-import json
 import urllib.request
 from collections import namedtuple
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+
+import cv2
+import numpy as np
 
 # 用 pythonw 執行時沒有終端機，補上輸出避免 YOLO 印訊息時出錯
 if sys.stdout is None:
@@ -124,6 +128,48 @@ class MapGuard:
     MAP_WAIT = 3.0                         # 開始後最多花幾秒辨識地圖
     MAP_CHECK_GAP = 2.0
 
+    def notify_verification(self, reason):
+        """測謊出現時以 Discord Webhook 回報；通知在背景送出，不阻塞核心。"""
+        discord = profiles.load_user()["discord"]    # 只存在本機，不跟著地圖發布
+        if not discord["on"]:
+            return
+        if profiles.discord_problem(discord):
+            log.warning("[測謊] Discord 回報已開啟，但 Webhook 網址不正確")
+            return
+        webhook = discord["webhook"].strip()
+
+        now = time.monotonic()
+        last = getattr(self, "_last_verification_notify", float("-inf"))
+        if now - last < 60.0:
+            return
+        self._last_verification_notify = now
+        payload = json.dumps({
+            "content": f"⚠️ NN小助手偵測到測謊／驗證視窗\n{reason}\n請立即人工確認遊戲畫面。"
+        }).encode("utf-8")
+
+        def send():
+            try:
+                request = urllib.request.Request(
+                    webhook,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5):
+                    pass
+                log.info("[測謊] Discord 回報已送出")
+            except Exception as exc:
+                log.warning("[測謊] Discord 回報失敗：%s", type(exc).__name__)
+
+        threading.Thread(target=send, name="discord-verification", daemon=True).start()
+
+    def focus_game(self):
+        """按下開始時切回遊戲；切不過去時，之後會照常等遊戲回到最前面。"""
+        if self.vision.window.activate():
+            log.info("[視窗] 已切回遊戲視窗")
+        else:
+            log.warning("[視窗] 沒辦法自動切回遊戲，請自己點一下遊戲視窗")
+
     def reset_map(self):
         self.current_map, self.map_mask = "", None
         self.seen_map = ""
@@ -212,6 +258,116 @@ class Buffs(qa.BuffManager):
         return super().next_due()
 
 
+class ExpReader:
+    """讀取狀態列的經驗值；字型是固定點陣，要完全相同才採用，讀不準就回傳 None。"""
+
+    LABEL = "ui_templates/exp_label.png"
+    DIGITS = {
+        "0": "...../.###./#...#/#...#/#...#/#...#/#...#/.###.",
+        "1": "../.#/##/.#/.#/.#/.#/.#",
+        "2": "...../.###./#...#/....#/...#./..#../.#.../#####",
+        "3": "...../.###./#...#/....#/..##./....#/#...#/.###.",
+        "4": "...../...#./..##./.#.#./#..#./#####/...#./...#.",
+        "5": "...../#####/#..../#..../.###./....#/#...#/.###.",
+        "6": "...../.###./#...#/#..../####./#...#/#...#/.###.",
+        "7": "...../#####/....#/....#/....#/...#./..#../..#..",
+        "8": "...../.###./#...#/#...#/.###./#...#/#...#/.###.",
+        "9": "...../.###./#...#/#...#/.####/....#/#...#/.###.",
+    }
+
+    def __init__(self):
+        self.label = qa.read_gray(qa.resolve(self.LABEL))
+        self.known = {shape: digit for digit, shape in self.DIGITS.items()}
+
+    def read(self, view):
+        h, w = self.label.shape
+        bar = view[-60:, :900]
+        if bar.shape[0] < h or bar.shape[1] < w + 120:
+            return None
+        scores = cv2.matchTemplate(
+            cv2.cvtColor(bar, cv2.COLOR_BGR2GRAY), self.label, cv2.TM_CCOEFF_NORMED
+        )
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if score < 0.95:
+            return None
+
+        part = bar[y + 1:y + 9, x + w:x + w + 110].astype(np.int16)
+        b, g, r = part[..., 0], part[..., 1], part[..., 2]
+        bracket = np.flatnonzero(((g - r > 30) & (g - b > 60)).sum(axis=0) >= 6)
+        if not bracket.size or part.shape[0] < 8:
+            return None
+
+        white = part[:, :bracket[0]].min(axis=2) > 200
+        edges = np.flatnonzero(np.diff(np.r_[0, white.any(axis=0).astype(np.int8), 0]))
+        text = ""
+        for start, end in zip(edges[::2], edges[1::2]):
+            shape = "/".join(
+                "".join("#" if v else "." for v in row) for row in white[:, start:end]
+            )
+            if shape not in self.known:
+                return None
+            text += self.known[shape]
+        return int(text) if text else None
+
+
+class DwellLearner:
+    """學習每一站停留多久時，平均每秒得到的經驗最多。
+
+    一次成績從開始停留算到開始在下一站停留，所以走路的時間也算在內。
+    中途打菁英怪、暫停或測謊時，那一次不列入。
+    """
+
+    ARMS = ("0.5", "0.75", "1.0", "1.25")  # 設定停留時間的倍數
+    USUAL = "1.0"
+    MIN_SECONDS = 8.0
+
+    def __init__(self):
+        self.learner = qa.Learner(dual.LOG_DIR / "combat_learn.json")
+        self.reader = ExpReader()
+        self.sample = None
+        self.usual_rate = {}               # 加成狀態 → [次數, 每秒經驗的近期平均]
+        self.warned = False
+        log.info("[學習-打怪] 已啟用，累積 %d 次成績", self.learner.updates)
+
+    def cancel(self):
+        self.sample = None
+
+    def finish(self, exp, boost, now):
+        sample, self.sample = self.sample, None
+        if sample is None or exp is None:
+            return
+        context, name, arm, started, before, old_boost = sample
+        seconds, gained = now - started, exp - before
+        # 升級、死亡扣經驗或加成中途改變時不能比較
+        if gained <= 0 or boost != old_boost or seconds < self.MIN_SECONDS:
+            return
+
+        rate = gained / seconds
+        usual = self.usual_rate.setdefault(boost, [0, rate])
+        if usual[0] >= 3:                  # 和同樣加成下的近期平均相比
+            self.learner.record(context, arm, rate / usual[1])
+            best, gain = self.learner.best(context, self.ARMS, self.USUAL)
+            log.info(
+                "[學習-打怪] %s：停留 ×%s，每秒經驗 %s（平均的 %.0f%%）；目前最佳 ×%s%s，累積 %d 次",
+                name, arm, f"{rate:,.0f}", 100 * rate / usual[1], best,
+                f"（多 {100 * gain:.0f}%）" if gain else "", self.learner.updates,
+            )
+        usual[0] = min(usual[0] + 1, 12)
+        usual[1] += (rate - usual[1]) / usual[0]
+
+    def begin(self, context, name, exp, boost, now):
+        """回傳這一站的停留倍數。"""
+        if exp is None:
+            if not self.warned:
+                self.warned = True
+                log.warning("[學習-打怪] 讀不到經驗值，先照原本的停留時間執行")
+            return 1.0
+        self.warned = False
+        arm = self.learner.choose(context, self.ARMS, self.USUAL)
+        self.sample = context, name, arm, now, exp, boost
+        return float(arm)
+
+
 class NNRunner(MapGuard, dual.AttackerRunner):
     """沿用原本的打怪流程，加上自訂路線、安全機制與狀態回報。"""
 
@@ -240,6 +396,31 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         super().__init__(cfg, settings, node)
         self.buffs = Buffs(cfg, self.vision)
         self.route = cfg["ROUTE"]
+        self.dwell = DwellLearner()
+
+    # ----- 學習停留時間 -----
+    def dwell_factor(self, spot):
+        """結算上一站的成績，並決定這一站停留時間的倍數。"""
+        if not self.cfg["COMBAT_RL_ENABLED"]:
+            self.dwell.cancel()
+            return 1.0
+
+        exp = self.dwell.reader.read(self.vision.crop(self.vision.grab()))
+        # 經驗加成這類道具會改變每秒經驗，有沒有生效要分開比較
+        boost = tuple(
+            s["name"] for i, s in enumerate(self.buffs.skills)
+            if self.buffs.is_item(i) and self.buffs.active[i]
+        )
+        now = time.monotonic()
+        self.dwell.finish(exp, boost, now)
+        if not spot["area"]:
+            return 1.0
+
+        title = json.dumps(self.engine.profile["title"], sort_keys=True).encode()
+        place = hashlib.sha256(title).hexdigest()[:8]
+        return self.dwell.begin(
+            f"{place}|{self.route['name']}|{spot['x']:g}", spot["name"], exp, boost, now
+        )
 
     # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
     def toggle_pause(self):
@@ -247,29 +428,20 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             log.warning("[安全] 還沒設定技能按鍵，不能開始")
             return
         if self.pause_event.is_set():
-            was_popup = self.paused_by_popup
-            if hasattr(self.vision, "window") and self.vision.window.activate():
-                log.info("[視窗] 已切回遊戲視窗")
-            else:
-                log.warning("[視窗] 找不到遊戲視窗，將等待視窗回到前景")
+            self.focus_game()
+            human = bool(self.human_reason)    # 剛處理完測謊；安全暫停不算
             self.human_reason = self.pause_reason = ""
             self.focus_seen = False
             self.missing = {"player": [None, 0], "map": [None, 0]}
             self.started = True
-            # 測謊恢復沿用目前已知的地圖與起點，不重新辨識地圖；一般手動恢復仍照原本流程確認。
-            self.need_map = self.engine.library is not None and not was_popup
-            if was_popup:
-                # 沿用目前已知的起點與座標，只退回路線上一個攻擊站，避免在原站繼續停留。
-                stations = self.route["stations"]
-                if len(stations) > 1:
-                    self.station = (self.station - 1) % len(stations)
-                    self.dwell_until = 0.0
-                    log.info(
-                        "[測謊] 恢復攻擊前退回上一站：%s",
-                        stations[self.station]["name"],
-                    )
-            # 讓 qa_runner.toggle_pause 知道這次是測謊恢復；它完成後會清掉旗標。
-            self.paused_by_popup = was_popup
+            # 剛處理完測謊就沿用已確認過的地圖，其他情況都重新確認
+            self.need_map = self.engine.library is not None and (
+                self.need_map or not human or not self.current_map
+            )
+            if human:
+                self.previous_station()
+            # 已經有起點就接續原本的路線；要換起點由介面的「重設起點」處理
+            self.paused_by_popup = self.home_x is not None
         super().toggle_pause()
 
     def start_running(self):
@@ -311,42 +483,6 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         self.publish(force=True)
         super().hold_for_human(frame, reason)
 
-    def notify_verification(self, reason):
-        """測謊出現時以 Discord Webhook 回報；通知在背景送出，不阻塞核心。"""
-        safety = self.cfg.get("SAFETY", {})
-        if not safety.get("verification_discord_enabled", False):
-            return
-
-        webhook = str(safety.get("verification_discord_webhook", "")).strip()
-        if not webhook:
-            log.warning("[測謊] Discord 回報已開啟，但沒有設定 Webhook URL")
-            return
-
-        now = time.monotonic()
-        last = getattr(self, "_last_verification_notify", float("-inf"))
-        if now - last < 60.0:
-            return
-        self._last_verification_notify = now
-        payload = json.dumps({
-            "content": f"⚠️ NN小助手偵測到測謊／驗證視窗\n{reason}\n請立即人工確認遊戲畫面。"
-        }).encode("utf-8")
-
-        def send():
-            try:
-                request = urllib.request.Request(
-                    webhook,
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(request, timeout=5):
-                    pass
-                log.info("[測謊] Discord 回報已送出")
-            except Exception as exc:
-                log.warning("[測謊] Discord 回報失敗：%s", type(exc).__name__)
-
-        threading.Thread(target=send, name="discord-verification", daemon=True).start()
-
     def wait_for_game(self):
         """遊戲不在最前面時放開按鍵；依設定原地等待，或直接暫停。"""
         if self.vision.game_ready():
@@ -359,6 +495,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             self.auto_pause("遊戲視窗失去焦點")
 
         self.release_all()
+        self.dwell.cancel()
         self.waiting = True
         self.using = ""
         log.info("[視窗] 遊戲不在最前面，先放開按鍵等待")
@@ -533,7 +670,15 @@ class NNRunner(MapGuard, dual.AttackerRunner):
                 casted = True
         return casted
 
+    ELITE_RELEASE = 0.3                    # 看不到目標這麼久就先放開技能，避免揮空
+
     def should_release(self):
+        """看不到目標先停手，但仍留在原地確認，被特效擋住時不會誤以為打完了。"""
+        if (
+            self.lost_since is not None
+            and time.monotonic() - self.lost_since >= self.ELITE_RELEASE
+        ):
+            return True
         return any(not self.buffs.cooldown_left(i) for i in self.elite_waiting)
 
     def late_elite_buff(self):
@@ -555,6 +700,17 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         if self.rehome_event.is_set():
             self.lap = 1
         super().update_home()
+
+    def previous_station(self):
+        """退回上一個位置不同的站，避免測謊處理完又在原地停留太久。"""
+        stations = self.route["stations"]
+        here = self.current()["x"]
+        for back in range(1, len(stations)):
+            index = (self.station - back) % len(stations)
+            if stations[index]["x"] != here:
+                self.station, self.hold_left = index, 0
+                log.info("[測謊] 處理完畢，先回到上一站：%s", stations[index]["name"])
+                return
 
     def next_station(self):
         stations = self.route["stations"]
@@ -619,7 +775,9 @@ class NNRunner(MapGuard, dual.AttackerRunner):
                 self.cfg["MOVE_TAP_TIME"],
             )
 
-        seconds = self.hold_left or qa.random.uniform(*spot["dwell"])
+        seconds = self.hold_left
+        if not seconds:
+            seconds = qa.random.uniform(*spot["dwell"]) * self.dwell_factor(spot)
         self.hold_left = 0
         self.next_text = f"前往 {self.upcoming()}"
 
@@ -653,6 +811,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
 
         if self.update_elite(objects):
             self.after_elite = True
+            self.dwell.cancel()
             self.hold_left = 0
             if not self.elite_buffed and self.buff_for_elite():
                 return
@@ -675,6 +834,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             self.handle_buff(due)
         elif self.help_due():
             self.action = "幫隊友補技能"
+            self.dwell.cancel()
             self.give_help()
         else:
             self.handle_normal()
@@ -706,6 +866,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         if cfg["ROUTE"] != old["ROUTE"]:
             self.route = cfg["ROUTE"]
             self.station, self.hold_left, self.lap = 0, 0, 1
+            self.dwell.cancel()
 
         samples = self.detector.samples
         if cfg["SAVE_ELITE_SAMPLES"] != old["SAVE_ELITE_SAMPLES"]:
@@ -724,6 +885,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
     # ----- 待命 -----
     def on_idle(self):
         """暫停期間：更新預覽、處理介面的測試要求。除了「試按鍵」不會送出按鍵。"""
+        self.dwell.cancel()
         self.apply_pending()
 
         if self.engine.take_start():
@@ -1039,13 +1201,10 @@ class NNLooter(MapGuard, dual.LooterRunner):
     # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
     def toggle_pause(self):
         if self.pause_event.is_set():
-            if hasattr(self.vision, "window") and self.vision.window.activate():
-                log.info("[視窗] 已切回遊戲視窗")
-            else:
-                log.warning("[視窗] 找不到遊戲視窗，將等待視窗回到前景")
             if self.engine.locked:
                 log.warning("[安全] 還沒設定技能按鍵，不能開始")
                 return
+            self.focus_game()
             self.human_reason = self.pause_reason = ""
             self.lost_since = None
             self.resumed = self.need_map = True
@@ -1086,6 +1245,7 @@ class NNLooter(MapGuard, dual.LooterRunner):
         """客戶端不累積除錯截圖。"""
 
     def hold_for_human(self, frame, score):
+        self.notify_verification("遊戲出現驗證視窗")
         self.human_reason = "遊戲出現驗證視窗"
         self.publish(force=True)
         super().hold_for_human(frame, score)

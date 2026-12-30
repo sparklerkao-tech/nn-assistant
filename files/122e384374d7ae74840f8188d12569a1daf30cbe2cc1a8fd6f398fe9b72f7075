@@ -352,7 +352,7 @@ class GameWindow:
         )
 
     def activate(self):
-        """把遊戲視窗切到前景，回傳是否找到遊戲視窗。"""
+        """把遊戲視窗切到前景，回傳有沒有成功。"""
         if self.hwnd is None:
             self.find()
         if self.hwnd is None:
@@ -361,7 +361,7 @@ class GameWindow:
         if user32.IsIconic(self.hwnd):
             user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(self.hwnd)
-        return True
+        return self.is_foreground()
 
 
 class WindowVision(qa.Vision):
@@ -915,26 +915,29 @@ class SupportBuffWatch:
                 x=self.pos[0], y=self.pos[1],
             )
 
-    @staticmethod
-    def save_remote_rl_status(msg):
+    remote_updates = None
+
+    def save_remote_rl_status(self, msg):
         status = {
             "received_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "source": "looter",
             "loot_updates": int(msg.get("loot_updates", 0)),
             "loot_states": int(msg.get("loot_states", 0)),
-            "loot_best_q": float(msg.get("loot_best_q", 0.0)),
         }
+        if status["loot_updates"] == self.remote_updates:
+            return                         # 沒有新成績就不重複記錄
+        self.remote_updates = status["loot_updates"]
         try:
             LOG_DIR.mkdir(exist_ok=True)
             temp = REMOTE_RL_STATUS.with_suffix(".tmp")
             temp.write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(temp, REMOTE_RL_STATUS)
             log.info(
-                "[RL-遠端撿物] 更新 #%d、狀態 %d、最高 Q %.3f",
-                status["loot_updates"], status["loot_states"], status["loot_best_q"],
+                "[學習-遠端撿物] 累積 %d 次成績、%d 種情境",
+                status["loot_updates"], status["loot_states"],
             )
         except OSError as exc:
-            log.warning("[RL-遠端撿物] 狀態儲存失敗：%s", exc)
+            log.warning("[學習-遠端撿物] 狀態儲存失敗：%s", exc)
 
 
 class AttackerRunner(qa.QARunner):
@@ -2069,90 +2072,6 @@ class LootScore:
             log.warning("[計分] 存檔失敗：%s", exc)
 
 
-class LootPolicy:
-    """撿物移動的表格式 Q-learning；YOLO 只提供觀察，不負責決策。"""
-
-    ACTIONS = ("left", "stop", "right", "jump", "teleport")
-
-    def __init__(self, path=None, alpha=0.22, gamma=0.90, epsilon=0.03):
-        self.path = path or LOG_DIR / "loot_q.json"
-        self.alpha, self.gamma, self.epsilon = alpha, gamma, epsilon
-        self.q = {}
-        self.updates = 0
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.q = {str(k): {str(a): float(v) for a, v in row.items()}
-                      for k, row in data.get("q", {}).items()}
-            self.updates = int(data.get("updates", 0))
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError) as exc:
-            log.warning("[RL] 無法讀取 Q 表，重新開始：%s", exc)
-
-    @staticmethod
-    def state(dx, velocity, visible, stuck, near):
-        direction = -1 if dx < -8 else 1 if dx > 8 else 0
-        distance = min(6, int(abs(dx) // 50))
-        speed = -1 if velocity < -1 else 1 if velocity > 1 else 0
-        return f"{direction}:{distance}:{speed}:{int(visible)}:{int(stuck)}:{int(near)}"
-
-    def values(self, state):
-        values = self.q.setdefault(state, {})
-        # 舊版 Q 表沒有 teleport，載入後自動補欄位。
-        for action in self.ACTIONS:
-            values.setdefault(action, 0.0)
-        return values
-
-    def choose(self, state, allow_jump=False, allow_teleport=False):
-        legal = list(self.ACTIONS[:3])
-        if allow_jump:
-            legal.append("jump")
-        if allow_teleport:
-            legal.append("teleport")
-        values = self.values(state)
-        direction = int(state.split(":", 1)[0])
-        baseline = {-1: "left", 0: "stop", 1: "right"}[direction]
-        distance = int(state.split(":")[1])
-        stuck = int(state.split(":")[4])
-        # 新狀態的 Q 值都為 0；先沿用幾何方向，避免冷啟動時固定選 left。
-        if max(values[action] for action in legal) < 0.20:
-            # 遠距離或卡住時給瞬移少量探索機會，讓它有機會學到瞬移的價值。
-            if (
-                "teleport" in legal
-                and (distance >= 4 or stuck >= 1)
-                and random.random() < 0.15
-            ):
-                return "teleport"
-            return baseline
-        if random.random() < self.epsilon:
-            return random.choice(legal)
-        return max(legal, key=lambda action: values[action])
-
-    def update(self, state, action, reward, next_state=None, done=False):
-        values = self.values(state)
-        old = values[action]
-        future = 0.0 if done else max(self.values(next_state).values())
-        values[action] = old + self.alpha * (reward + self.gamma * future - old)
-        self.updates += 1
-        if self.updates % 10 == 0:
-            log.info(
-                "[RL-撿物] 更新 #%d：動作=%s 獎勵=%.2f Q=%.3f",
-                self.updates, action, reward, values[action],
-            )
-        if self.updates % 10 == 0 or done:
-            self.save()
-
-    def save(self):
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temp = self.path.with_suffix(".tmp")
-            temp.write_text(json.dumps({"updates": self.updates, "q": self.q},
-                                       ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(temp, self.path)
-        except OSError as exc:
-            log.warning("[RL] Q 表儲存失敗：%s", exc)
-
-
 class LootDetector:
     """只取 player 與 item，不處理怪物。"""
 
@@ -2582,7 +2501,10 @@ class LooterRunner:
         self.ropes = MapBook()
         self.reader = None
         self.score = LootScore()
-        self.policy = LootPolicy() if self.options.get("RL_ENABLED", True) else None
+        self.learner = (
+            qa.Learner(LOG_DIR / "loot_learn.json")
+            if self.options.get("RL_ENABLED", True) else None
+        )
         self.ropes.climb_cost = lambda rope: self.score.climb_cost(self.map_name(), rope)
         self.setup_senses(cfg, settings)
 
@@ -2812,13 +2734,11 @@ class LooterRunner:
         if now < self.next_rl_report:
             return
         self.next_rl_report = now + 10.0
-        policy = self.policy
-        values = [value for row in policy.q.values() for value in row.values()] if policy else []
         self.node.send(
             "RL_STATUS",
-            loot_updates=policy.updates if policy else 0,
-            loot_states=len(policy.q) if policy else 0,
-            loot_best_q=max(values, default=0.0),
+            loot_updates=self.learner.updates if self.learner else 0,
+            loot_states=len(self.learner.data) if self.learner else 0,
+            loot_best_q=0.0,               # 舊版主機仍會讀取這個欄位
         )
 
     def observe(self):
@@ -3670,16 +3590,46 @@ class LooterRunner:
             self.reader = None
         return "gone"
 
+    STOP_ARMS = ("1.0", "0.6", "1.5")      # 撿取停止距離的倍數
+    MOVE_ARMS = ("walk", "teleport")
+    FAIL_COST = 3.0                        # 沒撿到時，視為花了預期時間的幾倍
+
+    def chase_tactic(self, distance):
+        """這一趟的做法：遠的學要不要瞬移，近的學離道具多近才停。回傳 (情境, 做法)。"""
+        far = bool(self.teleport) and distance >= self.TELEPORT_MIN_DISTANCE
+        arms = self.MOVE_ARMS if far else self.STOP_ARMS
+        size = "近" if distance < self.TELEPORT_MIN_DISTANCE else "中" if distance < 400 else "遠"
+        context = f"{self.map_name()}|{size}|{'move' if far else 'stop'}"
+        if self.learner is None:
+            return context, arms[0]
+        return context, self.learner.choose(context, arms, arms[0])
+
+    def score_chase(self, context, tactic, result, seconds, distance):
+        """用「實際花的時間／預期時間」當成績；分不出有沒有撿到的不列入。"""
+        if self.learner is None or result not in ("picked", "timeout", "fell"):
+            return
+        expected = 1.0 + distance / self.WALK_SPEED_PX
+        cost = min(self.FAIL_COST, seconds / expected) if result == "picked" else self.FAIL_COST
+        self.learner.record(context, tactic, -cost)
+        if self.learner.updates % 10 == 0:
+            arms = self.MOVE_ARMS if tactic in self.MOVE_ARMS else self.STOP_ARMS
+            best, gain = self.learner.best(context, arms, arms[0])
+            log.info(
+                "[學習-撿物] 累積 %d 次；%s 目前最佳做法 %s%s", self.learner.updates, context,
+                best, f"（省下預期時間的 {100 * gain:.0f}%）" if gain else "",
+            )
+
     def chase_item(self, world, floor_y, sure):
         """走到道具位置並持續按拾取鍵。
 
         辨識偶爾會閃掉，所以看不到時仍照記住的位置走過去，到了才判斷有沒有撿到。
         """
         start_x = self.pos[0]
-        distance = abs(world - start_x * self.MAP_SCALE)
+        far = abs(world - start_x * self.MAP_SCALE)
+        context, tactic = self.chase_tactic(far)
         started = time.monotonic()
         deadline = (
-            started + self.options["CHASE_TIMEOUT"] + distance / self.WALK_SPEED_PX
+            started + self.options["CHASE_TIMEOUT"] + far / self.WALK_SPEED_PX
         )
         seen = gone = stuck = 0
         picks, arrived = self.pick_count, None
@@ -3690,23 +3640,17 @@ class LooterRunner:
             1, int(self.options.get("ITEM_POSITION_SAMPLES", 3))
         ))
         stop_range = float(self.options.get("PICKUP_RANGE_PX", 25))
+        if tactic in self.STOP_ARMS:
+            stop_range *= float(tactic)
         resume_range = max(
             stop_range + 8,
             float(self.options.get("PICKUP_RESUME_RANGE_PX", 42)),
         )
         walking = True
         next_pickup = 0.0
-        previous_state = previous_action = None
-        previous_distance = distance
 
-        def finish(result, final_world, reward):
-            if self.policy is not None and previous_state is not None:
-                final_state = self.policy.state(
-                    (final_world - self.pos[0] * self.MAP_SCALE) if self.pos else 0,
-                    0, False, result in ("timeout", "lost", "fell"), False,
-                )
-                self.policy.update(previous_state, previous_action or "stop", reward,
-                                   final_state, True)
+        def finish(result, final_world):
+            self.score_chase(context, tactic, result, time.monotonic() - started, far)
             return result, final_world
 
         try:
@@ -3729,7 +3673,7 @@ class LooterRunner:
                     else:
                         self.ignore(world, floor_y)
                         log.info("[撿物] 掉下平台，依新樓層重新掃蕩")
-                    return finish("fell", world, -5.0)
+                    return finish("fell", world)
 
                 foot, items = self.detector.see(frame)
                 near = [
@@ -3745,42 +3689,29 @@ class LooterRunner:
                     samples.append(self.world_x(item, foot))
                     ordered = sorted(samples)
                     world = ordered[len(ordered) // 2]
-                # 控制方向也使用平滑後的世界座標，不只平滑追蹤記憶。
+                    # 控制方向也使用平滑後的世界座標，不只平滑追蹤記憶。
                     dx = world - self.pos[0] * self.MAP_SCALE
                 else:
                     dx = world - self.pos[0] * self.MAP_SCALE
 
                     # 近的可能只是被角色擋住，仍走過去；遠的才當誤判
-                    if not sure and not seen and distance > 300 and now - started > 1.0:
+                    if not sure and not seen and far > 300 and now - started > 1.0:
                         log.info("[撿物] 只閃現一次，視為誤判")
-                        return finish("lost", world, -3.0)
+                        return finish("lost", world)
 
                 if self.pick_count > picks and not near and abs(dx) <= 120:
-                    return finish("picked", world, 10.0)
+                    return finish("picked", world)
 
                 # 進入小範圍後停下；要重新走，必須超過較大的離開範圍。
                 # 這個遲滯避免角色在道具附近因偵測誤差反覆煞車、起步。
                 distance = abs(dx)
-                velocity = previous_distance - distance
-                near_target = distance <= stop_range
-                if self.policy is not None:
-                    state = self.policy.state(
-                        dx, velocity, bool(near), stuck > 0, near_target,
-                    )
-                    if previous_state is not None:
-                        reward = velocity * 0.04 - 0.01
-                        self.policy.update(previous_state, previous_action, reward, state)
-                    previous_state = state
-                    previous_distance = distance
                 if walking and distance <= stop_range:
                     self.keys.walk(0)
                     walking = False
-                    previous_action = "stop"
                 elif not walking and distance > resume_range:
                     walking = True
 
                 if not walking:
-                    previous_action = "stop"
                     last_change = now
                     gone = 0 if near else gone + 1
                     arrived = None if near else arrived or now
@@ -3792,43 +3723,21 @@ class LooterRunner:
                         if seen:
                             self.count_pick()
                         log.info("[撿物] 走到位置後道具已不在，視為撿到")
-                        return finish("picked", world, 10.0)
+                        return finish("picked", world)
                     # 道具還在面前時不能結束追蹤；保持停下並持續按撿物鍵，
                     # 直到道具消失或收到遊戲撿取訊息。
                 else:
-                    if self.policy is not None:
-                        allow_teleport = (
-                            bool(self.teleport)
-                            and not near_target
-                            and now - self.last_loot_teleport >= self.TELEPORT_COOLDOWN
-                            and (distance >= self.TELEPORT_MIN_DISTANCE or stuck >= 1)
-                        )
-                        previous_action = self.policy.choose(
-                            state,
-                            allow_jump=stuck >= 2,
-                            allow_teleport=allow_teleport,
-                        )
-                    else:
-                        previous_action = "right" if dx > 0 else "left"
+                    self.keys.walk(1 if dx > 0 else -1)
 
-                    if previous_action == "stop":
-                        self.keys.walk(0)
-                    elif previous_action == "jump":
-                        self.keys.tap(self.jump)
-                        self.keys.walk(1 if dx > 0 else -1)
-                    elif previous_action == "teleport":
-                        stuck_before = stuck
-                        self.keys.walk(0)
+                    if (
+                        tactic == "teleport" and not stuck
+                        and distance >= self.TELEPORT_MIN_DISTANCE
+                        and now - self.last_loot_teleport >= self.TELEPORT_COOLDOWN
+                    ):
+                        time.sleep(0.05)   # 要先按住方向鍵，瞬移才會往道具那邊去
                         self.keys.tap(self.teleport, 0.08)
                         self.last_loot_teleport = now
-                        last_change = now
-                        stuck = 0
-                        log.info(
-                            "[RL-撿物] 嘗試瞬移：距離 %.0f px、卡住 %d 次",
-                            distance, stuck_before,
-                        )
-                    else:
-                        self.keys.walk(1 if previous_action == "right" else -1)
+                        log.info("[撿物] 往道具瞬移：距離 %.0f px", distance)
 
                     if abs(self.pos[0] - last_x) >= 0.8:
                         last_x, last_change, stuck = self.pos[0], now, 0
@@ -3856,7 +3765,7 @@ class LooterRunner:
 
         self.ignore(world, floor_y)
         log.info("[撿物] 追逐逾時，暫時忽略這個道具")
-        return finish("timeout", world, -5.0)
+        return finish("timeout", world)
 
     def choose_moves(self, x, y, ropes):
         """決定換層順序：太久沒去的先巡，其次是看得到道具的平台，最後隨機。"""

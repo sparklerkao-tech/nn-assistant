@@ -58,7 +58,7 @@
     "release_range": 200,
     "turn_min": 30,
     "confirm_frames": 3,
-    "lost_seconds": 0.3,
+    "lost_seconds": 1.0,
     "reposition_delay": 0.5,
     "confidence": 0.65,
     "combat_rl_enabled": true
@@ -121,9 +121,7 @@
     "player_pause": true,
     "player_seconds": 10.0,
     "map_pause": true,
-    "map_seconds": 10.0,
-    "verification_discord_enabled": false,
-    "verification_discord_webhook": ""
+    "map_seconds": 10.0
    },
    "link": false,
    "save_samples": false,
@@ -552,7 +550,7 @@
      "key": "9",
      "duration": 900.0,
      "cooldown": 0.0,
-     "lead": 10.0,
+     "lead": 0.0,
      "icon": "ui_templates/icon_1798619866110.png",
      "picture": "",
      "when": "keep",
@@ -582,7 +580,7 @@
      "key": "9",
      "duration": 900.0,
      "cooldown": 0.0,
-     "lead": 10.0,
+     "lead": 0.0,
      "icon": "ui_templates/icon_1798619866110.png",
      "picture": "",
      "when": "keep",
