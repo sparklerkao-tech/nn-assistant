@@ -58,7 +58,7 @@
     "release_range": 200,
     "turn_min": 30,
     "confirm_frames": 3,
-    "lost_seconds": 1.5,
+    "lost_seconds": 0.3,
     "reposition_delay": 0.5,
     "confidence": 0.65,
     "combat_rl_enabled": true

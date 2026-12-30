@@ -3792,7 +3792,9 @@ class LooterRunner:
                         if seen:
                             self.count_pick()
                         log.info("[撿物] 走到位置後道具已不在，視為撿到")
-                    return finish("picked", world, 10.0)
+                        return finish("picked", world, 10.0)
+                    # 道具還在面前時不能結束追蹤；保持停下並持續按撿物鍵，
+                    # 直到道具消失或收到遊戲撿取訊息。
                 else:
                     if self.policy is not None:
                         allow_teleport = (
