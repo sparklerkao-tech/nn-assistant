@@ -30,6 +30,10 @@ CONFIG = {
     "HOTKEY_EXIT": "f12",
     "START_PAUSED": True,
     "COMBAT_RL_ENABLED": True,
+    # 留空時統計除 player / elite_target 外的 YOLO 物件；
+    # 若模型有明確普通怪類別，可填入例如 ("mob", "monster")。
+    "COMBAT_MOB_LABELS": (),
+    "COMBAT_MOB_CLEAR_REWARD": 2.0,
 
     "MONITOR_INDEX": 1,
     "CAPTURE_REGION": None,
@@ -456,6 +460,24 @@ class Detector:
 
         log.info("YOLO 模型載入完成：%s", path.name)
         log.info("模型辨識類別：%s", self.model.names)
+
+        known_labels = set(self.model.names.values())
+        mob_labels = set(cfg.get("COMBAT_MOB_LABELS", ()))
+        inferred_mobs = known_labels - {
+            cfg["CLASS_PLAYER"], cfg["CLASS_ELITE"]
+        }
+        if not mob_labels and not inferred_mobs:
+            log.warning(
+                "[RL-打怪] 模型沒有普通怪類別（目前只有 %s）；"
+                "範圍清怪獎勵會是 0，請先把普通怪加入 YOLO 訓練",
+                ", ".join(sorted(known_labels)),
+            )
+        elif mob_labels and not (mob_labels & known_labels):
+            log.warning(
+                "[RL-打怪] COMBAT_MOB_LABELS=%s 不在模型類別 %s，"
+                "範圍清怪獎勵會是 0",
+                sorted(mob_labels), sorted(known_labels),
+            )
 
         for name in (cfg["CLASS_PLAYER"], cfg["CLASS_ELITE"]):
             if name not in self.model.names.values():
@@ -1017,6 +1039,10 @@ class QARunner:
             log.warning("[RL-打怪] 未啟用：COMBAT_RL_ENABLED=False")
         self.combat_transition = None
         self.combat_target_hits = 0
+        self.combat_mob_start = 0
+        self.combat_mob_min = 0
+        self.combat_mob_seen = False
+        self.last_combat_mob_count = 0
         self.rehome_event = threading.Event()
         self.paused_by_popup = False
 
@@ -1267,11 +1293,11 @@ class QARunner:
                     # 至少留一點時間，下一輪會先解除騎寵再回來攻擊
                     return max(0.1, deadline - time.monotonic())
 
-                if (
-                    self.detector.model is not None
-                    and self.update_elite(self.look())
-                ):
-                    return max(0, deadline - time.monotonic())
+                if self.detector.model is not None:
+                    objects = self.look()
+                    self.observe_combat_mobs(objects)
+                    if self.update_elite(objects):
+                        return max(0, deadline - time.monotonic())
 
     def hold_single_skill(self):
         self.check_interrupt()
@@ -1485,7 +1511,41 @@ class QARunner:
     STATIONS = (("原點", 0), ("左側", -1), ("原點", 0), ("右側", 1))
 
     def combat_state(self):
-        return f"station:{self.station}:targets:{min(self.combat_target_hits, 3)}"
+        return (
+            f"station:{self.station}:targets:{min(self.combat_target_hits, 3)}"
+            f":mobs:{min(self.combat_mob_start, 5)}"
+        )
+
+    def combat_mob_count(self, objects):
+        """估算範圍技能前後的普通怪數量，作為清怪獎勵代理。"""
+        labels = tuple(self.cfg.get("COMBAT_MOB_LABELS", ()))
+        ignored = {self.cfg["CLASS_PLAYER"], self.cfg["CLASS_ELITE"]}
+        if labels:
+            return sum(obj["label"] in labels for obj in objects)
+        return sum(obj["label"] not in ignored for obj in objects)
+
+    def observe_combat_mobs(self, objects):
+        count = self.combat_mob_count(objects)
+        self.combat_mob_seen |= count > 0
+        if self.combat_mob_min and count < self.combat_mob_min:
+            self.combat_mob_min = count
+        elif not self.combat_mob_min:
+            self.combat_mob_min = count
+        return count
+
+    def combat_clear_reward(self, elapsed):
+        cleared = max(0, self.combat_mob_start - self.combat_mob_min)
+        reward = cleared * float(self.cfg.get("COMBAT_MOB_CLEAR_REWARD", 2.0))
+        # 有看到目標但沒有清掉時給極小回饋，避免所有選擇永遠同分。
+        if self.combat_mob_seen and cleared == 0:
+            reward = -0.1
+        if cleared:
+            log.info(
+                "[RL-打怪] 範圍清怪：開始 %d、最低 %d、清除 %d、耗時 %.1f 秒、獎勵 %.2f",
+                self.combat_mob_start, self.combat_mob_min, cleared,
+                elapsed, reward,
+            )
+        return reward
 
     def learn_combat(self, reward, done=True):
         if self.combat_policy is None or self.combat_transition is None:
@@ -1637,10 +1697,15 @@ class QARunner:
             *self.cfg["SIDE_SKILL_HOLD" if side else "AREA_SKILL_HOLD"]
         )
         log.info("[狀態1] %s：持續按住範圍技能 %.1f 秒", name, seconds)
+        self.combat_mob_start = self.last_combat_mob_count
+        self.combat_mob_min = self.combat_mob_start
+        self.combat_mob_seen = self.combat_mob_start > 0
+        started = time.monotonic()
         self.hold_left = 0
         self.hold_left = self.hold_area_skill(seconds)
         self.total_attacks += 1
-        self.learn_combat(1.0 + min(self.combat_target_hits, 2) * 1.5, done=True)
+        reward = self.combat_clear_reward(time.monotonic() - started)
+        self.learn_combat(reward, done=True)
 
         if self.total_attacks % self.cfg["LOG_EVERY_N_ATTACKS"] == 0:
             log.info(
@@ -1656,6 +1721,7 @@ class QARunner:
 
     def step(self):
         objects = self.look()
+        self.last_combat_mob_count = self.observe_combat_mobs(objects)
         self.update_home()
 
         if self.update_elite(objects):
