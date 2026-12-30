@@ -904,6 +904,7 @@ class AttackerRunner(qa.QARunner):
         self.vision = WindowVision(cfg, settings["WINDOW_TITLE"])
         self.minimap = WindowMinimap(cfg, settings["MINIMAP"], self.vision)
         self.buffs.icons = WindowBuffIcons(cfg, self.vision)
+        self.load_mount()
         self.watch = (
             SupportBuffWatch(cfg, settings, node, self.vision, self.minimap)
             if node else None
@@ -911,6 +912,9 @@ class AttackerRunner(qa.QARunner):
         self.watched_frame = None
         if self.watch:
             self.watch.can_help = lambda: not self.elite_active
+
+    def make_mount_icons(self):
+        return WindowBuffIcons(self.mount_config(), self.vision)
 
     def help_due(self):
         return self.watch is not None and self.watch.next_help() is not None
@@ -920,6 +924,7 @@ class AttackerRunner(qa.QARunner):
         self.set_state(qa.State.BUFF_MANAGER)
         self.release_all()
         self.wait(self.cfg["ATTACK_END_DELAY"])
+        self.clear_mount()
         job = self.watch.next_help()
         if job is None:                    # 等動作結束時對方離開了
             return

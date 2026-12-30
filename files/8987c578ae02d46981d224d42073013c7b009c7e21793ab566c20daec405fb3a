@@ -95,6 +95,16 @@ CONFIG = {
     "KEY_REPEAT_INTERVAL": 0.03,       # 按住技能時重送按下訊號的間隔，模擬真實鍵盤長按
     "ELITE_CHECK_INTERVAL": 0.5,       # 按住範圍技能期間，每隔幾秒檢查菁英怪
 
+    # 組合技（範圍技能＋騎寵＋騎寵）：騎寵圖示一直不消失就是卡住，要解除才能攻擊
+    "MOUNT_KEY": "",                   # 解除騎寵的按鍵；空白 = 這個職業不用騎寵
+    "MOUNT_ICON": "ui_templates/mount.png",
+    "MOUNT_STUCK_TIME": 1.0,           # 攻擊中圖示連續出現這麼久才算卡住（實測：正常每次閃 0.4 秒以內）
+    "MOUNT_IDLE_TIME": 0.6,            # 沒有在攻擊時，連續出現這麼久就算卡住
+    "MOUNT_CHECK_GAP": 0.04,           # 確認期間每隔幾秒看一次
+    "MOUNT_TRIES": 3,                  # 每次解除最多按幾次
+    "MOUNT_GONE_TIME": 1.5,            # 每次按下後，等圖示消失的最長秒數
+    "MOUNT_RETRY_WAIT": 10.0,          # 都沒解除時隔幾秒再試
+
     # 循環：原點攻擊 -> 左側攻擊 -> 原點攻擊 -> 右側攻擊；次數為 0 的方向會跳過
     # 用小地圖黃點定位；小地圖 1 像素約等於畫面 16 像素
     "MINIMAP_TITLE_IMAGE": "ui_templates/minimap_title.png",
@@ -940,6 +950,9 @@ class QARunner:
         self.pending_verification = None
         self.pending_covered = None
         self.elite_buffed = False
+        self.mount_icons = None
+        self.mount_retry_at = 0.0
+        self.load_mount()
 
         for key in (
             cfg["KEY_LEFT"],
@@ -947,8 +960,69 @@ class QARunner:
             cfg["AREA_SKILL_KEY"],
             cfg["SINGLE_SKILL_KEY"],
             *(b["key"] for b in cfg["BUFF_SKILLS"]),
+            *([cfg["MOUNT_KEY"]] if cfg["MOUNT_KEY"] else []),
         ):
             scan_code(key)
+
+    # ----- 騎寵 -----
+    def mount_config(self):
+        """借用輔助技能的圖示比對。"""
+        return {**self.cfg, "BUFF_SKILLS": [
+            {"name": "騎寵", "icon": self.cfg["MOUNT_ICON"]}
+        ]}
+
+    def make_mount_icons(self):
+        return BuffIcons(self.mount_config())
+
+    def load_mount(self):
+        self.mount_retry_at = 0.0
+        self.mount_icons = self.make_mount_icons() if self.cfg["MOUNT_KEY"] else None
+
+    def mount_visible(self):
+        self.check_interrupt()
+        score = self.mount_icons.scores(self.vision.grab())["騎寵"]
+        return score >= self.cfg["BUFF_ICON_THRESHOLD"]
+
+    def mount_stuck(self, seconds):
+        """圖示連續 seconds 秒都在才算卡住；組合技正常施放時只會一閃一閃。"""
+        if self.mount_icons is None or time.monotonic() < self.mount_retry_at:
+            return False
+
+        since = time.monotonic()
+        while self.mount_visible():
+            if time.monotonic() - since >= seconds:
+                return True
+            self.wait(self.cfg["MOUNT_CHECK_GAP"])
+        return False
+
+    def mount_gone(self):
+        """等圖示消失；連續兩次沒看到才算。"""
+        deadline = time.monotonic() + self.cfg["MOUNT_GONE_TIME"]
+        missing = 0
+
+        while time.monotonic() < deadline:
+            self.wait(0.1)
+            missing = 0 if self.mount_visible() else missing + 1
+            if missing >= 2:
+                return True
+        return False
+
+    def clear_mount(self):
+        """卡在騎寵上就解除。沒有騎著時絕對不按，否則反而會騎上去。"""
+        if not self.mount_stuck(self.cfg["MOUNT_IDLE_TIME"]):
+            return
+
+        key, total = self.cfg["MOUNT_KEY"], self.cfg["MOUNT_TRIES"]
+        for n in range(1, total + 1):
+            log.info("[騎寵] 卡住了，解除騎寵（按鍵 %s，第 %d/%d 次）", key, n, total)
+            self.tap(key)
+            if self.mount_gone():
+                log.info("[騎寵] 已解除，繼續攻擊")
+                return
+
+        wait = self.cfg["MOUNT_RETRY_WAIT"]
+        self.mount_retry_at = time.monotonic() + wait
+        log.warning("[騎寵] 按了 %d 次都沒有解除，%.0f 秒後再試", total, wait)
 
     def toggle_pause(self):
         if self.pause_event.is_set():
@@ -1098,6 +1172,7 @@ class QARunner:
 
     def hold_area_skill(self, seconds):
         self.check_interrupt()
+        self.clear_mount()
         deadline = time.monotonic() + seconds
 
         with self.hold_attack(self.cfg["AREA_SKILL_KEY"]):
@@ -1112,6 +1187,10 @@ class QARunner:
 
                 self.wait(min(remain, self.cfg["ELITE_CHECK_INTERVAL"]))
 
+                if self.mount_stuck(self.cfg["MOUNT_STUCK_TIME"]):
+                    # 至少留一點時間，下一輪會先解除騎寵再回來攻擊
+                    return max(0.1, deadline - time.monotonic())
+
                 if (
                     self.detector.model is not None
                     and self.update_elite(self.look())
@@ -1120,10 +1199,13 @@ class QARunner:
 
     def hold_single_skill(self):
         self.check_interrupt()
+        self.clear_mount()
 
         with self.hold_attack(self.cfg["SINGLE_SKILL_KEY"]):
             while True:
                 self.wait(self.cfg["ELITE_HOLD_CHECK"])
+                if self.mount_stuck(self.cfg["MOUNT_STUCK_TIME"]):
+                    return
                 objects = self.look()
 
                 if not self.update_elite(objects):
@@ -1250,6 +1332,7 @@ class QARunner:
         self.set_state(State.BUFF_MANAGER)
         self.release_all()
         self.wait(self.cfg["ATTACK_END_DELAY"])
+        self.clear_mount()                 # 騎著的時候不能施放技能
 
         skill = self.buffs.skills[index]
         name, key = skill["name"], skill["key"]
@@ -1508,6 +1591,8 @@ class QARunner:
             self.cfg["SINGLE_SKILL_KEY"],
         }
         keys.update(s["key"] for s in self.cfg["BUFF_SKILLS"])
+        if self.cfg["MOUNT_KEY"]:
+            keys.add(self.cfg["MOUNT_KEY"])
 
         for key in keys:
             self.key_up(key)

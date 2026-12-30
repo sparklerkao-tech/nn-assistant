@@ -41,6 +41,8 @@ WHEN = {KEEP: "平常維持", BOTH: "平常＋菁英怪出現時", ELITE: "只�
 # 必填、勾選才用、可以選「沒有這個技能」、目前不能用（沒有開啟雙機連線）
 NEED, PICK, SPARE, OFF = "need", "pick", "spare", "off"
 ATTACK_NAMES = {"area": "範圍攻擊技能", "single": "單體攻擊技能"}
+MOUNT = "mount"                            # 會用騎寵組合技的職業，攻擊技能裡多這一項
+MOUNT_ICON = "ui_templates/mount.png"
 FACINGS = ("auto", "left", "right")
 
 
@@ -125,7 +127,7 @@ def default_profile():
         "hotkeys": {"pause": old["HOTKEY_PAUSE"], "exit": old["HOTKEY_EXIT"]},
         "job": DEFAULT_JOB,                # 技能屬於職業，存檔時會寫回 nn_jobs.json
         "attack": blank_attack(),
-        "keys": {"area": old["AREA_SKILL_KEY"], "single": old["SINGLE_SKILL_KEY"]},
+        "keys": {"area": old["AREA_SKILL_KEY"], "single": old["SINGLE_SKILL_KEY"], MOUNT: "1"},
         "strategy": {
             "attack_range": cfg["ATTACK_RANGE_PX"],
             "release_range": cfg["ATTACK_RELEASE_PX"],
@@ -162,6 +164,10 @@ def default_profile():
         "link": bool(old["NETWORK"]["ENABLED"]),
         "save_samples": bool(old["SAVE_ELITE_SAMPLES"]),
     }
+
+
+def blank_mount():
+    return {"name": "解除騎寵", "icon": MOUNT_ICON}
 
 
 # ---------- 檢查 ----------
@@ -207,6 +213,11 @@ def problems(profile):
 
     used = {}
     keys = [("範圍技能", profile["keys"]["area"]), ("單體技能", profile["keys"]["single"])]
+    if MOUNT in profile["attack"]:
+        keys.append(("解除騎寵", profile["keys"][MOUNT]))
+        issue = icon_problem(profile["attack"][MOUNT]["icon"])
+        if issue:
+            out.append(f"騎寵的圖示無法使用：{issue}")
     keys += [(s["name"], s["key"]) for s in profile["skills"] if s["enabled"]]
     keys += [("移動", "left"), ("移動", "right")]
 
@@ -640,6 +651,9 @@ def skill_slots(content, user):
             (slot, job["attack"][slot]["name"] or name, job["attack"][slot]["icon"], NEED)
             for slot, name in ATTACK_NAMES.items()
         ]
+        if MOUNT in job["attack"]:
+            mount = job["attack"][MOUNT]
+            out.append((MOUNT, mount["name"], mount["icon"], NEED))
         out += [
             (f"skill:{s['name']}", s["name"], s["picture"] or s["icon"], PICK)
             for s in job["skills"]
@@ -741,6 +755,9 @@ def client_maps(content, user):
         for item in out:
             item["keys"] = {"area": keys["area"], "single": keys["single"]}
             item["job"] = user["job"]
+            item["attack"] = copy.deepcopy(content["jobs"][user["job"]]["attack"])
+            if MOUNT in item["attack"]:
+                item["keys"][MOUNT] = keys[MOUNT]
             item["skills"] = copy.deepcopy(content["jobs"][user["job"]]["skills"])
             for skill in item["skills"]:
                 skill["enabled"] = skill["name"] in user["when"]
@@ -810,6 +827,7 @@ def core_config(profile):
     cfg = copy.deepcopy(qa.CONFIG)
     strategy, safety = profile["strategy"], profile["safety"]
     skills = [s for s in profile["skills"] if s["enabled"]]
+    mount = profile["attack"].get(MOUNT)
 
     cfg.update({
         "START_PAUSED": True,
@@ -817,6 +835,8 @@ def core_config(profile):
         "HOTKEY_EXIT": profile["hotkeys"]["exit"],
         "AREA_SKILL_KEY": profile["keys"]["area"],
         "SINGLE_SKILL_KEY": profile["keys"]["single"],
+        "MOUNT_KEY": profile["keys"][MOUNT] if mount else "",
+        "MOUNT_ICON": mount["icon"] if mount else MOUNT_ICON,
         "ATTACK_RANGE_PX": strategy["attack_range"],
         "ATTACK_RELEASE_PX": strategy["release_range"],
         "TURN_MIN_PX": strategy["turn_min"],

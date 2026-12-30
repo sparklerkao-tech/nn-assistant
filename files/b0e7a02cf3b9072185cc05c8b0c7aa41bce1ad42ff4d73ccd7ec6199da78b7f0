@@ -342,7 +342,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             safety["map_seconds"], "小地圖連續讀取失敗",
         )
         self.guard(
-            "player", self.find_player(objects) is not None,
+            "player", self.find_player(objects) is not None or self.guess_x() is not None,
             safety["player_pause"] and self.detector.model is not None,
             safety["player_seconds"], "持續偵測不到玩家",
         )
@@ -351,6 +351,41 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         return objects
 
     glance = look
+
+    MAP_SCALE = 16                         # 小地圖 1 像素約等於畫面 16 像素
+
+    def guess_x(self):
+        """模型只認得訓練過的角色外觀；會用騎寵的職業認不出來時，改用小地圖推算畫面位置。
+
+        鏡頭跟著角色走，到地圖邊緣才停住；實測誤差大多在 100 像素內。
+        """
+        if not self.cfg["MOUNT_KEY"] or self.map_x is None:
+            return None
+        if self.minimap.area is None or self.vision.rect is None:
+            return None
+
+        left, _, right, _ = self.vision.rect
+        view = (right - left) / self.MAP_SCALE
+        width = self.minimap.area[2] - self.minimap.area[0]
+        camera = max(0.0, min(self.map_x - view / 2, width - view))
+        return left + (self.map_x - camera) * self.MAP_SCALE
+
+    def elite_dx(self, objects):
+        dx = super().elite_dx(objects)
+        if dx is not None or not self.has_elite(objects):
+            return dx
+        x = self.guess_x()
+        return None if x is None else min((
+            o["cx"] - x for o in objects if o["label"] == self.cfg["CLASS_ELITE"]
+        ), key=abs)
+
+    def clear_mount(self):
+        keep = self.action, self.using
+        self.action, self.using = "檢查騎寵", ""
+        try:
+            super().clear_mount()
+        finally:
+            self.action, self.using = keep
 
     def use_map(self, profile):
         if profile["name"] != self.current_map:
@@ -609,6 +644,9 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             self.buffs = Buffs(self.cfg, self.vision)
             self.elite_waiting = set()
             self.idle_scores = {}
+
+        if any(cfg[k] != old[k] for k in ("MOUNT_KEY", "MOUNT_ICON")):
+            self.load_mount()
 
         if cfg["ROUTE"] != old["ROUTE"]:
             self.route = cfg["ROUTE"]
@@ -1293,6 +1331,7 @@ class Engine:
         if runner is not None:
             keys.update((runner.cfg["AREA_SKILL_KEY"], runner.cfg["SINGLE_SKILL_KEY"]))
             keys.update(s["key"] for s in runner.cfg["BUFF_SKILLS"])
+            keys.add(runner.cfg["MOUNT_KEY"])
             if isinstance(runner, NNLooter):
                 keys.update(runner.keys.allowed)
         for key in keys:

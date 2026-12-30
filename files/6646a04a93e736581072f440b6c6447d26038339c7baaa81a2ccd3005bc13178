@@ -37,20 +37,25 @@
     "pause": "f10",
     "exit": "f12"
    },
-   "job": "英雄",
+   "job": "主教",
    "attack": {
     "area": {
-     "name": "虎咆嘯",
-     "icon": "ui_templates/hero_tiger.png"
+     "name": "天怒組合技",
+     "icon": ""
     },
     "single": {
-     "name": "無雙劍舞-改",
-     "icon": "ui_templates/hero_blade.png"
+     "name": "天箭",
+     "icon": ""
+    },
+    "mount": {
+     "name": "解除騎寵",
+     "icon": "ui_templates/mount.png"
     }
    },
    "keys": {
     "area": "space",
-    "single": "ctrl"
+    "single": "ctrl",
+    "mount": "1"
    },
    "strategy": {
     "attack_range": 150,
@@ -83,18 +88,6 @@
       {
        "name": "左內側",
        "x": -5.0,
-       "facing": "auto",
-       "dwell": [
-        45.0,
-        60.0
-       ],
-       "area": true,
-       "elite": true,
-       "safe": false
-      },
-      {
-       "name": "左外側",
-       "x": -10.0,
        "facing": "auto",
        "dwell": [
         45.0,
@@ -482,6 +475,77 @@
      "ally": false
     }
    ]
+  },
+  "主教": {
+   "attack": {
+    "area": {
+     "name": "天怒組合技",
+     "icon": ""
+    },
+    "single": {
+     "name": "天箭",
+     "icon": ""
+    },
+    "mount": {
+     "name": "解除騎寵",
+     "icon": "ui_templates/mount.png"
+    }
+   },
+   "skills": [
+    {
+     "name": "神聖祈禱",
+     "enabled": false,
+     "key": "1",
+     "duration": 180.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/bishop_prayer_buff.png",
+     "picture": "ui_templates/bishop_prayer.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "天使祝福",
+     "enabled": false,
+     "key": "1",
+     "duration": 200.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/bishop_bless_buff.png",
+     "picture": "ui_templates/bishop_bless.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "魔心防禦",
+     "enabled": false,
+     "key": "1",
+     "duration": 600.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/bishop_magic_buff.png",
+     "picture": "ui_templates/bishop_magic.png",
+     "when": "keep",
+     "ally": false
+    }
+   ]
+  },
+  "冰雷": {
+   "attack": {
+    "area": {
+     "name": "範圍組合技",
+     "icon": ""
+    },
+    "single": {
+     "name": "單體技能",
+     "icon": ""
+    },
+    "mount": {
+     "name": "解除騎寵",
+     "icon": "ui_templates/mount.png"
+    }
+   },
+   "skills": []
   }
  },
  "team": {
