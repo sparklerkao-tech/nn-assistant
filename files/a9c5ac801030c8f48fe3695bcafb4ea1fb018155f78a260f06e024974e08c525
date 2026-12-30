@@ -137,6 +137,13 @@ def default_profile():
             "reposition_delay": 0.5,
             "confidence": old["ELITE_CONF_THRESHOLD"],
         },
+        "loot_tuning": {
+            "PICKUP_RANGE_PX": int(old["LOOTER"]["PICKUP_RANGE_PX"]),
+            "PICKUP_RESUME_RANGE_PX": int(old["LOOTER"].get("PICKUP_RESUME_RANGE_PX", 42)),
+            "PICKUP_TAP_INTERVAL": float(old["LOOTER"].get("PICKUP_TAP_INTERVAL", 0.12)),
+            "ITEM_POSITION_SAMPLES": int(old["LOOTER"].get("ITEM_POSITION_SAMPLES", 3)),
+            "RL_ENABLED": bool(old["LOOTER"].get("RL_ENABLED", True)),
+        },
         "skills": [
             {
                 "name": s["name"],
@@ -195,6 +202,7 @@ def problems(profile):
     """回傳所有設定問題的說明；空清單代表可以使用。"""
     out = []
     strategy = profile["strategy"]
+    tuning = profile["loot_tuning"]
 
     if not profile["window_title"].strip():
         out.append("遊戲視窗標題不能空白")
@@ -210,6 +218,14 @@ def problems(profile):
         out.append("「放開技能距離」必須大於「進入攻擊距離」")
     if strategy["turn_min"] >= strategy["attack_range"]:
         out.append("「轉身判定距離」必須小於「進入攻擊距離」")
+    if tuning["PICKUP_RANGE_PX"] < 1:
+        out.append("撿物停止距離必須大於 0")
+    if tuning["PICKUP_RESUME_RANGE_PX"] <= tuning["PICKUP_RANGE_PX"]:
+        out.append("撿物重新移動距離必須大於停止距離")
+    if tuning["PICKUP_TAP_INTERVAL"] < 0.03:
+        out.append("撿物鍵間隔不能小於 0.03 秒")
+    if not 1 <= tuning["ITEM_POSITION_SAMPLES"] <= 9:
+        out.append("撿物座標平滑幀數必須介於 1～9")
 
     used = {}
     keys = [("範圍技能", profile["keys"]["area"]), ("單體技能", profile["keys"]["single"])]
@@ -845,6 +861,7 @@ def core_config(profile):
         "ELITE_LOST_SECONDS": strategy["lost_seconds"],
         "REPOSITION_DELAY": strategy["reposition_delay"],
         "SAVE_ELITE_SAMPLES": profile["save_samples"],
+        "LOOT_TUNING": copy.deepcopy(profile["loot_tuning"]),
         "SAFETY": dict(safety),
         "ROUTE": copy.deepcopy(active_route(profile)),
         "BUFF_SKILLS": [

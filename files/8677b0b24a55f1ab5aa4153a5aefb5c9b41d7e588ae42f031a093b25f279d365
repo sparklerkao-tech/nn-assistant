@@ -66,6 +66,13 @@
     "reposition_delay": 0.5,
     "confidence": 0.65
    },
+   "loot_tuning": {
+    "PICKUP_RANGE_PX": 25,
+    "PICKUP_RESUME_RANGE_PX": 42,
+    "PICKUP_TAP_INTERVAL": 0.12,
+    "ITEM_POSITION_SAMPLES": 3,
+    "RL_ENABLED": true
+   },
    "skills": [],
    "route": "左側掃蕩",
    "routes": [

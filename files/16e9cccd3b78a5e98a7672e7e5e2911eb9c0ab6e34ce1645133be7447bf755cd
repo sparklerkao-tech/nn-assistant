@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import ctypes
+import json
 import logging
 import os
 import random
@@ -28,6 +29,7 @@ CONFIG = {
     "HOTKEY_PAUSE": "f10",
     "HOTKEY_EXIT": "f12",
     "START_PAUSED": True,
+    "COMBAT_RL_ENABLED": True,
 
     "MONITOR_INDEX": 1,
     "CAPTURE_REGION": None,
@@ -335,6 +337,10 @@ class SampleSaver:
             # labels 只放採用的框；被捨棄的框放 rejected，人工確認是真的再貼回 labels
             for name in ("images", "labels", "rejected", "preview"):
                 (self.root / name).mkdir(parents=True, exist_ok=True)
+            # 人工確認後，把同名圖片與標註放進 approved/{images,labels}，
+            # training/build_dataset.py 才會納入下一輪訓練。
+            for name in ("images", "labels"):
+                (self.root / "approved" / name).mkdir(parents=True, exist_ok=True)
 
             self.count = sum(
                 1 for _ in (self.root / "images").glob("*.jpg")
@@ -913,6 +919,56 @@ class BuffManager:
         return " ".join(f"{k}:{v}" for k, v in self.summary().items()) or "無"
 
 
+class CombatPolicy:
+    """主攻巡邏用的表格式 Q-learning；偵測與技能確認仍由規則控制。"""
+
+    ACTIONS = ("left", "right")
+
+    def __init__(self, path=None, alpha=0.20, gamma=0.90, epsilon=0.08):
+        self.path = path or BASE_DIR / "logs" / "combat_q.json"
+        self.alpha, self.gamma, self.epsilon = alpha, gamma, epsilon
+        self.q = {}
+        self.updates = 0
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.q = {str(k): {str(a): float(v) for a, v in row.items()}
+                      for k, row in data.get("q", {}).items()}
+            self.updates = int(data.get("updates", 0))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("[RL-打怪] 無法讀取 Q 表，重新開始：%s", exc)
+
+    def values(self, state):
+        return self.q.setdefault(state, {action: 0.0 for action in self.ACTIONS})
+
+    def choose(self, state, actions=None):
+        legal = tuple(actions or self.ACTIONS)
+        if random.random() < self.epsilon:
+            return random.choice(legal)
+        values = self.values(state)
+        return max(legal, key=lambda action: values[action])
+
+    def update(self, state, action, reward, next_state=None, done=False):
+        values = self.values(state)
+        old = values[action]
+        future = 0.0 if done else max(self.values(next_state).values())
+        values[action] = old + self.alpha * (reward + self.gamma * future - old)
+        self.updates += 1
+        if self.updates % 10 == 0 or done:
+            self.save()
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(json.dumps({"updates": self.updates, "q": self.q},
+                                       ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(temp, self.path)
+        except OSError as exc:
+            log.warning("[RL-打怪] Q 表儲存失敗：%s", exc)
+
+
 class QARunner:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -941,6 +997,11 @@ class QARunner:
         self.hold_left = 0
         self.side_steps = 1
         self.blind_offset = 0
+        self.combat_policy = (
+            CombatPolicy() if cfg.get("COMBAT_RL_ENABLED", True) else None
+        )
+        self.combat_transition = None
+        self.combat_target_hits = 0
         self.rehome_event = threading.Event()
         self.paused_by_popup = False
 
@@ -1288,6 +1349,7 @@ class QARunner:
 
     def update_elite(self, objects):
         if self.has_elite(objects):
+            self.combat_target_hits += 1
             if not self.elite_active:
                 self.elite_active = self.confirm_elite()
             self.elite_lost = 0
@@ -1311,6 +1373,8 @@ class QARunner:
         return min((o["cx"] - player["cx"] for o in elites), key=abs)
 
     def handle_elite(self, objects):
+        # 找到菁英怪代表這個巡邏選擇有價值，回饋給上一個巡邏動作。
+        self.learn_combat(4.0, done=True)
         self.set_state(State.ELITE_COMBAT)
         dx = self.elite_dx(objects)
         if dx is None:
@@ -1405,6 +1469,18 @@ class QARunner:
 
     STATIONS = (("原點", 0), ("左側", -1), ("原點", 0), ("右側", 1))
 
+    def combat_state(self):
+        return f"station:{self.station}:targets:{min(self.combat_target_hits, 3)}"
+
+    def learn_combat(self, reward, done=True):
+        if self.combat_policy is None or self.combat_transition is None:
+            return
+        state, action = self.combat_transition
+        next_state = self.combat_state()
+        self.combat_policy.update(state, action, reward, next_state, done)
+        self.combat_transition = None
+        self.combat_target_hits = 0
+
     def update_home(self):
         if self.rehome_event.is_set():
             self.rehome_event.clear()
@@ -1434,14 +1510,26 @@ class QARunner:
             self.station = (self.station + 1) % total
             return
 
-        # 在原點：先看輪到的那一側，次數為 0 就改去另一側；兩側都是 0 則留在原點
-        for ahead in (1, 3):
-            station = (self.station + ahead) % total
+        # 在原點：RL 從可用的左右巡邏站中選一個；沒有資料時仍可探索兩側。
+        candidates = []
+        for station in (1, 3):
             side = "LEFT" if self.STATIONS[station][1] < 0 else "RIGHT"
             steps = random.randint(*self.cfg[f"PATROL_STEPS_{side}"])
             if steps:
-                self.station, self.side_steps = station, steps
-                return
+                candidates.append((station, side.lower()))
+        if candidates:
+            state = self.combat_state()
+            actions = [side for _, side in candidates]
+            action = (
+                self.combat_policy.choose(state, actions)
+                if self.combat_policy is not None else random.choice(actions)
+            )
+            self.station, self.side_steps = next(
+                (station, random.randint(*self.cfg[f"PATROL_STEPS_{side.upper()}"]))
+                for station, side in candidates if side == action
+            )
+            self.combat_transition = (state, action)
+            log.info("[RL-打怪] 選擇巡邏：%s", "左側" if action == "left" else "右側")
 
     def go_to_station(self):
         name, side = self.STATIONS[self.station]
@@ -1537,6 +1625,7 @@ class QARunner:
         self.hold_left = 0
         self.hold_left = self.hold_area_skill(seconds)
         self.total_attacks += 1
+        self.learn_combat(1.0 + min(self.combat_target_hits, 2) * 1.5, done=True)
 
         if self.total_attacks % self.cfg["LOG_EVERY_N_ATTACKS"] == 0:
             log.info(
