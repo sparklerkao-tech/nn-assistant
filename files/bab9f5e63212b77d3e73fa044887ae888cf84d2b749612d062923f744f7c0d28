@@ -3592,6 +3592,8 @@ class LooterRunner:
 
     STOP_ARMS = ("1.0", "0.6", "1.5")      # 撿取停止距離的倍數
     MOVE_ARMS = ("walk", "teleport")
+    CLOSER_AFTER = 0.5                     # 停下來撿不到，多久後再靠近一些
+    CLOSEST = 5.0
     FAIL_COST = 3.0                        # 沒撿到時，視為花了預期時間的幾倍
 
     def chase_tactic(self, distance):
@@ -3647,7 +3649,7 @@ class LooterRunner:
             float(self.options.get("PICKUP_RESUME_RANGE_PX", 42)),
         )
         walking = True
-        next_pickup = 0.0
+        next_pickup = stopped = 0.0
 
         def finish(result, final_world):
             self.score_chase(context, tactic, result, time.monotonic() - started, far)
@@ -3689,8 +3691,8 @@ class LooterRunner:
                     samples.append(self.world_x(item, foot))
                     ordered = sorted(samples)
                     world = ordered[len(ordered) // 2]
-                    # 控制方向也使用平滑後的世界座標，不只平滑追蹤記憶。
-                    dx = world - self.pos[0] * self.MAP_SCALE
+                    # 看得到道具時直接用畫面上的距離；小地圖 1 格等於畫面 16 像素，太粗會停偏
+                    dx = item[0] - foot[0]
                 else:
                     dx = world - self.pos[0] * self.MAP_SCALE
 
@@ -3705,9 +3707,14 @@ class LooterRunner:
                 # 進入小範圍後停下；要重新走，必須超過較大的離開範圍。
                 # 這個遲滯避免角色在道具附近因偵測誤差反覆煞車、起步。
                 distance = abs(dx)
+                if not walking and near and now - stopped > self.CLOSER_AFTER:
+                    # 道具就在面前卻撿不到，代表站得還不夠近：再靠近一些
+                    stopped = now
+                    stop_range = max(self.CLOSEST, stop_range / 2)
+                    resume_range = stop_range + 4
                 if walking and distance <= stop_range:
                     self.keys.walk(0)
-                    walking = False
+                    walking, stopped = False, now
                 elif not walking and distance > resume_range:
                     walking = True
 

@@ -511,7 +511,7 @@ def recv_json(sock):
 
 
 LOG_PATTERN = re.compile(
-    r"settings\.json|logs/[A-Za-z0-9_]+\.log|logs/fail_\d+_\d+\.png|logs/loot_scores\.json"
+    r"settings\.json|logs/[A-Za-z0-9_]+\.log(?:\.1)?|logs/fail_\d+_\d+\.png|logs/loot_(?:scores|learn)\.json"
     r"|evidence/popup_\d+_\d+\.png|my_icons/[A-Za-z0-9_]+\.png|maps/[^/\\:*?\"<>|.][^/\\:*?\"<>|]*\.json"
 )
 LOG_LIMIT = 30_000_000
@@ -525,7 +525,8 @@ def log_files():
 
     paths = [
         BASE_DIR / "settings.json", *BASE_DIR.glob("logs/*.log"),
-        BASE_DIR / "logs" / "loot_scores.json",
+        BASE_DIR / "logs" / "nn_assistant.log.1",
+        BASE_DIR / "logs" / "loot_scores.json", BASE_DIR / "logs" / "loot_learn.json",
         *BASE_DIR.glob("maps/*.json"), *BASE_DIR.glob("my_icons/*.png"), *newest("logs/fail_*.png", 30),
         *newest("evidence/popup_*.png", 5),
     ]
@@ -677,7 +678,7 @@ def connect(host, port, request):
         sock = socket.create_connection((host, port), timeout=4)
     except OSError:
         raise UpdateError(
-            f"連不到 {host}，請確認那台的小工具開著、有勾選允許遠端管理，防火牆也允許"
+            f"連不到 {host}，請確認那台的程式開著、設定裡有允許遠端管理，防火牆也允許"
         ) from None
 
     try:

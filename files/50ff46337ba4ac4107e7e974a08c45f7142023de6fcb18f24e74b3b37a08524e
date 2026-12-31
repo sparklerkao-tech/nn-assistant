@@ -13,7 +13,7 @@ import time
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QButtonGroup, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QScrollArea, QVBoxLayout, QWidget,
 )
 
@@ -148,6 +148,15 @@ class SetupDialog(QDialog):
         box.addWidget(self.webhook)
         self.discord_menu.currentIndexChanged.connect(self.discord_changed)
 
+        self.remote_menu = self.choices((("關閉", False), ("開啟", True)), self.user["remote"])
+        if not updates.is_developer():     # 開發者電腦本身不接受遠端管理
+            box.addLayout(self.row("允許開發者電腦管理這台", self.remote_menu))
+            box.addWidget(label(
+                "可以更新這台並讀取紀錄；只有開發者自己的第二台需要開啟。",
+                "small", wrap=True,
+            ))
+        self.remote_menu.currentIndexChanged.connect(self.check)
+
         self.problem = label("", "small", AMBER, wrap=True)
         box.addWidget(self.problem)
         line = QHBoxLayout()
@@ -258,7 +267,7 @@ class SetupDialog(QDialog):
                 )
         # 螢幕較矮時縮小清單，讓「完成」一定看得到
         room = self.screen().availableGeometry().height() - (
-            670 if self.user["link"]["on"] else 550
+            750 if self.user["link"]["on"] else 630
         )
         rows = len(slots) * 46 + (34 if picks else 12)
         self.area.setFixedHeight(min(rows, max(190, room)) if slots else 0)
@@ -321,6 +330,7 @@ class SetupDialog(QDialog):
         self.user["discord"] = {
             "on": self.discord_menu.currentData(), "webhook": self.webhook.text().strip(),
         }
+        self.user["remote"] = self.remote_menu.currentData()
         problem = profiles.user_problem(self.content, self.user)
         self.problem.setText(problem)
         self.done_button.setEnabled(not problem)
@@ -340,6 +350,7 @@ class ClientWindow(QWidget):
         self.closed = False
         self.updating = False
         self.jobs = queue.Queue()
+        self.server = None                 # 遠端管理；客戶在設定裡允許後才會開啟
 
         self.setObjectName("page")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -354,6 +365,8 @@ class ClientWindow(QWidget):
         self.timer.start(100)
         self.tick()
         self.in_background("check", updates.new_release)
+        self.sync_server()
+        QTimer.singleShot(0, self.resume)
 
     def build(self):
         box = QVBoxLayout(self)
@@ -490,6 +503,7 @@ class ClientWindow(QWidget):
         dialog = SetupDialog(self, self.content, self.user)
         if dialog.exec() == QDialog.Accepted and dialog.user != self.user:
             if self.save(dialog.user):
+                self.sync_server()
                 self.reload()
 
     def press(self):
@@ -507,6 +521,49 @@ class ClientWindow(QWidget):
         box.setText(text)
         box.addButton("知道了", QMessageBox.AcceptRole)
         box.exec()
+
+    # ----- 遠端管理 -----
+    def sync_server(self):
+        """依設定開關；只接受持有簽章金鑰的電腦，開發者電腦本身不開啟。"""
+        wanted = self.user["remote"] and not updates.is_developer()
+        if wanted == (self.server is not None):
+            return
+        if not wanted:
+            self.close_server()
+            return
+        try:
+            self.server = updates.RemoteServer(
+                updates.REMOTE_PORT, lambda: self.jobs.put(("remote", None)), core.log
+            )
+            core.log.info("[遠端] 已允許開發者電腦更新這台並讀取紀錄")
+        except OSError as exc:
+            core.log.error("[遠端] 無法開啟遠端管理：%s", exc)
+            self.jobs.put(("remote_failed", None))
+
+    def close_server(self):
+        if self.server is not None:
+            self.server.close()
+            self.server = None
+
+    def restart_for_remote(self):
+        """第二台收到更新：放開按鍵後重新開啟；原本在執行才會接著跑。"""
+        if self.closing:
+            return
+        if self.engine.status().phase in ACTIVE:
+            updates.ask_resume()
+        dialog = QApplication.activeModalWidget()
+        if dialog is not None:
+            dialog.close()
+        self.relaunch = False
+        self.updating = True
+        self.exit_code = None
+        self.close()
+
+    def resume(self):
+        if updates.take_resume() and self.ready():
+            core.log.info("[遠端] 更新完成，接著執行")
+            self.showMinimized()           # 讓出畫面，遊戲視窗才會回到最前面
+            self.engine.start()
 
     # ----- 更新 -----
     def in_background(self, kind, action):
@@ -533,6 +590,10 @@ class ClientWindow(QWidget):
                 self.release_notes = result.get("notes", "").strip()
                 self.notes_button.setVisible(bool(self.release_notes))
                 self.update_bar.show()
+        elif kind == "remote":
+            self.restart_for_remote()
+        elif kind == "remote_failed":
+            self.warn("沒辦法開啟遠端管理。請先關閉舊的小工具，再重新開啟 NN小助手。")
         elif result is True:
             self.update_text.setText("正在重新啟動…")
             self.exit_code = None          # 關閉後由啟動器安裝並重新開啟
@@ -655,5 +716,6 @@ class ClientWindow(QWidget):
         event.ignore()
         if not self.closing:
             self.closing = time.monotonic()
+            self.close_server()
             self.engine.stop()
             self.setEnabled(False)

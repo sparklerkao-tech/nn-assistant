@@ -15,6 +15,7 @@ import os
 import queue
 import sys
 import threading
+import re
 import time
 import urllib.request
 from collections import namedtuple
@@ -87,7 +88,41 @@ PREFIXES = {
     "[定位]": "跑圖", "[狀態1]": "跑圖", "[狀態2]": "戰鬥", "[輔助]": "技能",
     "[連動]": "技能", "[連線]": "系統", "[視窗]": "系統", "[偵測]": "偵測",
     "[存圖]": "偵測", "[安全]": "系統", "[計分]": "撿物",
+    "[撿物]": "撿物", "[換層]": "跑圖", "[爬繩]": "跑圖",
 }
+
+
+def classify(text):
+    """回傳 (分類, 去掉前綴的內容)；只是狀態切換時回傳 None。"""
+    for prefix, name in PREFIXES.items():
+        if text.startswith(prefix):
+            return name, text[len(prefix):].strip()
+    if text.startswith("====="):
+        return None                        # 狀態切換已經顯示在畫面上
+    return "戰鬥" if "菁英" in text else "系統", text
+
+
+LOG_LINE = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \[(\w+)\] (.*)")
+
+
+def read_events(path, size=400_000):
+    """把紀錄檔最後一段轉成事件；用來看第二台傳回來的紀錄。"""
+    with open(path, "rb") as file:
+        file.seek(max(0, path.stat().st_size - size))
+        lines = file.read().decode("utf-8", "replace").splitlines()
+    out = []
+    for line in lines:
+        found = LOG_LINE.fullmatch(line)
+        kind = classify(found[3]) if found else None
+        if kind is None:
+            continue
+        try:
+            stamp = time.mktime(time.strptime(found[1], "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            continue
+        level = {"ERROR": "error", "CRITICAL": "error", "WARNING": "warning"}.get(found[2], "info")
+        out.append(Event(stamp, level, *kind))
+    return out
 
 
 class EventHandler(logging.Handler):
@@ -98,18 +133,10 @@ class EventHandler(logging.Handler):
         self.target = target
 
     def emit(self, record):
-        text = record.getMessage()
-        category = "系統"
-
-        for prefix, name in PREFIXES.items():
-            if text.startswith(prefix):
-                category, text = name, text[len(prefix):].strip()
-                break
-        else:
-            if "菁英" in text:
-                category = "戰鬥"
-            if text.startswith("====="):
-                return                     # 狀態切換已經顯示在畫面上
+        kind = classify(record.getMessage())
+        if kind is None:
+            return
+        category, text = kind
 
         level = (
             "error" if record.levelno >= logging.ERROR
@@ -311,61 +338,289 @@ class ExpReader:
 
 
 class DwellLearner:
-    """學習每一站停留多久時，平均每秒得到的經驗最多。
+    """從經驗曲線學習每一站停留多久最划算。
 
-    一次成績從開始停留算到開始在下一站停留，所以走路的時間也算在內。
-    中途打菁英怪、暫停或測謊時，那一次不列入。
+    停留時每秒讀一次經驗值，一次停留就能知道停 10、20、30 秒……各得到多少，
+    不必一種一種試。算出較好的停留時間後，和目前的設定輪流各跑幾圈，
+    確認每秒經驗真的比較高才採用，否則維持原本的設定。
     """
 
-    ARMS = ("0.5", "0.75", "1.0", "1.25")  # 設定停留時間的倍數
-    USUAL = "1.0"
-    MIN_SECONDS = 8.0
+    STEP = 5.0                             # 曲線每一格的秒數
+    READ_EVERY = 1.0
+    CURVE_WINDOW = 20                      # 曲線只看最近約這麼多次停留
+    NEED_VISITS = 4                        # 每一站至少要有幾次停留才開始計算
+    LONGEST = 1.25                         # 最多停留到設定時間的幾倍
+    SHORTEST = 0.3
+    ONE_CHANGE = 0.35                      # 一次最多縮短到目前的幾倍
+    WORTH = 0.03                           # 預估至少多這麼多才值得實測
+    BLOCK = 4                              # 輪流測試時每種連續跑幾圈，第一圈不計
+    LAPS = 4                               # 每種至少幾圈才下結論
+    MAX_LAPS = 12
+    MARGIN = 1.5
 
     def __init__(self):
-        self.learner = qa.Learner(dual.LOG_DIR / "combat_learn.json")
+        self.path = dual.LOG_DIR / "combat_curve.json"
         self.reader = ExpReader()
-        self.sample = None
-        self.usual_rate = {}               # 加成狀態 → [次數, 每秒經驗的近期平均]
+        self.data = {}
         self.warned = False
-        log.info("[學習-打怪] 已啟用，累積 %d 次成績", self.learner.updates)
+        self.clear()
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            for book in saved.values():    # 欄位不齊就當作壞檔
+                if set(book) != set(self.new_book()):
+                    raise ValueError("格式不符")
+            self.data = saved
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            log.warning("[學習-打怪] 無法讀取紀錄，重新開始：%s", exc)
+        log.info("[學習-打怪] 已啟用，以經驗曲線學習停留時間")
+
+    @staticmethod
+    def new_book():
+        return {
+            "curves": {},                  # 站點 → 每一格的 [次數, 平均每秒經驗]
+            "walk": {},                    # 站點 → 離開後走到下一站的 [次數, 秒數, 經驗]
+            "rate": {},                    # 加成狀態 → [次數, 整圈每秒經驗]
+            "base": {}, "plan": {},        # 站點 → 停留秒數；空的代表用原本設定
+            "laps": {"base": [0, 0.0, 0.0], "plan": [0, 0.0, 0.0]},
+            "count": 0, "wait": 0, "rejected": 0,
+        }
+
+    def clear(self):
+        self.visit = self.lap = None
+        self.pending = []
+        self.arm, self.last_arm = "base", None
+        self.next_read = 0.0
 
     def cancel(self):
-        self.sample = None
+        """中途打菁英怪、暫停或測謊：已量到的曲線仍有效，這一圈的成績作廢。"""
+        self.close_visit()
+        self.visit = self.lap = self.last_arm = None
 
-    def finish(self, exp, boost, now):
-        sample, self.sample = self.sample, None
-        if sample is None or exp is None:
+    # ----- 停留期間 -----
+    def resume(self, now):
+        if self.visit:
+            visit = self.visit             # 補技能期間得到的經驗不算在曲線裡
+            visit["from"], visit["exp"] = now, None if visit["held"] else visit["last"]
+            self.next_read = 0.0
+
+    def pause(self, now):
+        """補技能時先停止計時，那段時間不算在曲線裡。"""
+        visit = self.visit
+        if visit and visit["from"] is not None:
+            visit["held"] += now - visit["from"]
+            visit["from"], visit["left"] = None, now
+
+    def sample(self, view, now):
+        visit = self.visit
+        if not visit or visit["from"] is None or now < self.next_read:
             return
-        context, name, arm, started, before, old_boost = sample
-        seconds, gained = now - started, exp - before
-        # 升級、死亡扣經驗或加成中途改變時不能比較
-        if gained <= 0 or boost != old_boost or seconds < self.MIN_SECONDS:
-            return
-
-        rate = gained / seconds
-        usual = self.usual_rate.setdefault(boost, [0, rate])
-        if usual[0] >= 3:                  # 和同樣加成下的近期平均相比
-            self.learner.record(context, arm, rate / usual[1])
-            best, gain = self.learner.best(context, self.ARMS, self.USUAL)
-            log.info(
-                "[學習-打怪] %s：停留 ×%s，每秒經驗 %s（平均的 %.0f%%）；目前最佳 ×%s%s，累積 %d 次",
-                name, arm, f"{rate:,.0f}", 100 * rate / usual[1], best,
-                f"（多 {100 * gain:.0f}%）" if gain else "", self.learner.updates,
-            )
-        usual[0] = min(usual[0] + 1, 12)
-        usual[1] += (rate - usual[1]) / usual[0]
-
-    def begin(self, context, name, exp, boost, now):
-        """回傳這一站的停留倍數。"""
+        self.next_read = now + self.READ_EVERY
+        exp = self.reader.read(view)
         if exp is None:
+            return
+        if visit["exp"] is not None:
+            if exp < visit["exp"]:         # 升級、死亡，或數字被遮住
+                self.cancel()
+                return
+            visit["gain"] += exp - visit["exp"]
+        visit["exp"] = visit["last"] = exp
+        visit["points"].append((visit["held"] + now - visit["from"], visit["gain"]))
+
+    def close_visit(self):
+        """把這次停留切成每 5 秒一格，留待換算。"""
+        visit = self.visit
+        if visit and not visit["closed"] and len(visit["points"]) > 1:
+            times, gains = zip(*visit["points"])
+            edges = np.arange(0, times[-1] + 0.01, self.STEP)
+            self.pending.append((
+                visit["book"], visit["spot"], visit["boost"],
+                (np.diff(np.interp(edges, times, gains)) / self.STEP).tolist(),
+            ))
+            visit["closed"] = True
+
+    # ----- 換站 -----
+    def begin(self, key, stations, index, exp, boost, now):
+        """到站時呼叫，回傳這一站的停留倍數。stations 是每站的 (位置, 原本秒數)。"""
+        if exp is None:
+            self.cancel()
             if not self.warned:
                 self.warned = True
                 log.warning("[學習-打怪] 讀不到經驗值，先照原本的停留時間執行")
             return 1.0
         self.warned = False
-        arm = self.learner.choose(context, self.ARMS, self.USUAL)
-        self.sample = context, name, arm, now, exp, boost
-        return float(arm)
+
+        book = self.data.setdefault(key, self.new_book())
+        boost = "+".join(boost) or "無加成"
+        self.close_visit()
+        self.finish_walk(book, exp, boost, now)
+
+        first = 1 if len(stations) > 2 and stations[0][0] == stations[-1][0] else 0
+        if index == first:
+            self.finish_lap(book, stations[first:], exp, boost, now)
+            self.arm = "base"
+            if book["plan"]:
+                if book["count"] // self.BLOCK % 2 == 0:
+                    self.arm = "plan"
+                book["count"] += 1
+            self.lap = {"book": key, "from": now, "exp": exp, "boost": boost}
+        self.flush(book)
+
+        spot, usual = stations[index]
+        self.visit = {
+            "book": key, "spot": spot, "boost": boost, "points": [(0.0, 0)], "gain": 0,
+            "held": 0.0, "from": None, "exp": None, "last": exp, "left": now, "closed": False,
+        }
+        seconds = book[self.arm].get(spot) or book["base"].get(spot) or usual
+        curve = book["curves"].get(spot, [])
+        if not book["plan"] and (curve[0][0] if curve else 0) % 3 == 2:
+            seconds = max(seconds, usual * self.LONGEST)    # 偶爾停久一點，才知道更久好不好
+        return seconds / usual
+
+    def finish_walk(self, book, exp, boost, now):
+        visit, rate = self.visit, book["rate"].get(boost)
+        if not visit or not rate or visit["boost"] != boost or exp < visit["last"]:
+            return
+        stat = book["walk"].setdefault(visit["spot"], [0, 0.0, 0.0])
+        stat[0] = min(stat[0] + 1, self.CURVE_WINDOW)
+        stat[1] += (now - visit["left"] - stat[1]) / stat[0]
+        stat[2] += ((exp - visit["last"]) / rate[1] - stat[2]) / stat[0]
+
+    def flush(self, book):
+        """不同加成的經驗先除以當時的平均，才能放在同一條曲線比較。"""
+        keep = []
+        for item in self.pending:
+            key, spot, boost, rows = item
+            if self.data.get(key) is not book:
+                continue
+            if boost not in book["rate"]:
+                keep.append(item)          # 還沒跑完第一圈，不知道平均
+                continue
+            curve = book["curves"].setdefault(spot, [])
+            for i, value in enumerate(rows):
+                if i == len(curve):
+                    curve.append([0, 0.0])
+                stat = curve[i]
+                stat[0] = min(stat[0] + 1, self.CURVE_WINDOW)
+                stat[1] += (value / book["rate"][boost][1] - stat[1]) / stat[0]
+        self.pending = keep[-20:]
+        self.save()
+
+    def finish_lap(self, book, cycle, exp, boost, now):
+        lap, self.lap = self.lap, None
+        last, self.last_arm = self.last_arm, self.arm
+        if (
+            not lap or self.data.get(lap["book"]) is not book
+            or lap["boost"] != boost or exp <= lap["exp"]
+        ):
+            return
+        rate = (exp - lap["exp"]) / (now - lap["from"])
+        usual = book["rate"].setdefault(boost, [0, rate])
+
+        if not book["plan"]:
+            usual[0] = min(usual[0] + 1, 12)
+            usual[1] += (rate - usual[1]) / usual[0]
+            log.info("[學習-打怪] 這一圈每秒經驗 %s", f"{rate:,.0f}")
+            if book["wait"] > 0:
+                book["wait"] -= 1
+            else:
+                self.flush(book)
+                self.propose(book, cycle)
+            return
+
+        if last == self.arm:               # 剛換做法的第一圈會受前一種影響，不計
+            qa.Learner.add(book["laps"][self.arm], rate / usual[1], self.MAX_LAPS)
+            self.judge(book)
+
+    def propose(self, book, cycle):
+        """由曲線算出整圈每秒經驗最高的停留時間。"""
+        options, now = {}, {}
+        for spot, usual in cycle:
+            curve = book["curves"].get(spot, [])
+            now[spot] = base = book["base"].get(spot, usual)
+            full = int(base // self.STEP)
+            if spot not in book["walk"] or len(curve) < full or any(
+                stat[0] < self.NEED_VISITS for stat in curve[:full]
+            ):
+                return
+            total, rows = 0.0, [(0.0, 0.0)]
+            for i, (count, mean) in enumerate(curve):
+                if count < 3:
+                    break
+                total += mean * self.STEP
+                rows.append(((i + 1) * self.STEP, total))
+            low = max(10.0, self.SHORTEST * usual, self.ONE_CHANGE * base)
+            high = min(self.LONGEST * usual, base / self.ONE_CHANGE)
+            options[spot] = rows, [r for r in rows if low <= r[0] <= high]
+            if not options[spot][1]:
+                return
+
+        def speed(choice):
+            seconds = gained = 0.0
+            for spot, _ in cycle:
+                times, gains = zip(*options[spot][0])
+                walk = book["walk"][spot]
+                held = min(choice[spot], times[-1])
+                seconds += held + walk[1]
+                gained += float(np.interp(held, times, gains)) + walk[2]
+            return gained / seconds
+
+        best, plan = speed(now), now
+        for _ in range(20):                # 漲速低於整圈平均就該離開；平均會跟著變，重複到穩定
+            trial = {
+                spot: max(rows, key=lambda r: r[1] - best * r[0])[0]
+                for spot, (_, rows) in options.items()
+            }
+            value = speed(trial)
+            if value <= best + 1e-9:
+                break
+            best, plan = value, trial
+
+        gain = best / speed(now) - 1
+        if gain < self.WORTH:
+            book["wait"] = 5
+            log.info("[學習-打怪] 目前的停留時間已接近最佳，維持不變")
+            return
+        book["plan"], book["count"] = plan, 0
+        book["laps"] = self.new_book()["laps"]
+        log.info(
+            "[學習-打怪] 曲線算出較好的停留時間（%s），預估多 %.0f%%，開始輪流實測",
+            self.describe(plan), 100 * gain,
+        )
+
+    def judge(self, book):
+        old, new = book["laps"]["base"], book["laps"]["plan"]
+        if min(old[0], new[0]) < self.LAPS:
+            return
+        gain = new[1] - old[1]
+        error = (old[2] / old[0] + new[2] / new[0]) ** 0.5
+        if gain > max(self.WORTH, self.MARGIN * error):
+            log.info(
+                "[學習-打怪] 實測每秒經驗多 %.0f%%，改用新的停留時間：%s",
+                100 * gain / old[1], self.describe(book["plan"]),
+            )
+            book["base"], book["rejected"], book["wait"] = book["plan"], 0, 5
+        elif gain < -error or min(old[0], new[0]) >= self.MAX_LAPS:
+            book["rejected"] = min(book["rejected"] + 1, 4)
+            book["wait"] = 15 * book["rejected"]
+            log.info("[學習-打怪] 實測沒有比較好，維持目前的停留時間")
+        else:
+            return
+        book["plan"] = {}
+
+    @staticmethod
+    def describe(plan):
+        return "、".join(f"位置 {spot} 停 {seconds:.0f} 秒" for spot, seconds in plan.items())
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+            temp.replace(self.path)
+        except OSError as exc:
+            log.warning("[學習-打怪] 儲存失敗：%s", exc)
 
 
 class NNRunner(MapGuard, dual.AttackerRunner):
@@ -399,8 +654,8 @@ class NNRunner(MapGuard, dual.AttackerRunner):
         self.dwell = DwellLearner()
 
     # ----- 學習停留時間 -----
-    def dwell_factor(self, spot):
-        """結算上一站的成績，並決定這一站停留時間的倍數。"""
+    def dwell_factor(self):
+        """結算上一站的經驗曲線，並決定這一站停留時間的倍數。"""
         if not self.cfg["COMBAT_RL_ENABLED"]:
             self.dwell.cancel()
             return 1.0
@@ -411,16 +666,22 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             s["name"] for i, s in enumerate(self.buffs.skills)
             if self.buffs.is_item(i) and self.buffs.active[i]
         )
-        now = time.monotonic()
-        self.dwell.finish(exp, boost, now)
-        if not spot["area"]:
-            return 1.0
+        if not all(s["area"] and min(s["dwell"]) > 0 for s in self.route["stations"]):
+            return 1.0                     # 有只停留不攻擊的站時，整圈無法這樣比較
 
         title = json.dumps(self.engine.profile["title"], sort_keys=True).encode()
         place = hashlib.sha256(title).hexdigest()[:8]
-        return self.dwell.begin(
-            f"{place}|{self.route['name']}|{spot['x']:g}", spot["name"], exp, boost, now
-        )
+        stations = [(f"{s['x']:g}", sum(s["dwell"]) / 2) for s in self.route["stations"]]
+        # 改過路線或停留時間就重新學
+        key = f"{place}|{self.route['name']}|" + "|".join(f"{x}:{t:g}" for x, t in stations)
+        return self.dwell.begin(key, stations, self.station, exp, boost, time.monotonic())
+
+    def hold_area_skill(self, seconds):
+        self.dwell.resume(time.monotonic())
+        try:
+            return super().hold_area_skill(seconds)
+        finally:
+            self.dwell.pause(time.monotonic())
 
     # ----- 控制（可由介面或熱鍵執行緒呼叫） -----
     def toggle_pause(self):
@@ -539,6 +800,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
             safety["player_seconds"], "持續偵測不到玩家",
         )
         self.check_map()
+        self.dwell.sample(self.vision.crop(self.frame), time.monotonic())
         self.publish()
         return objects
 
@@ -777,7 +1039,7 @@ class NNRunner(MapGuard, dual.AttackerRunner):
 
         seconds = self.hold_left
         if not seconds:
-            seconds = qa.random.uniform(*spot["dwell"]) * self.dwell_factor(spot)
+            seconds = qa.random.uniform(*spot["dwell"]) * self.dwell_factor()
         self.hold_left = 0
         self.next_text = f"前往 {self.upcoming()}"
 
@@ -1430,6 +1692,7 @@ class Engine:
         self.results = queue.Queue()
         self.jobs = queue.Queue()
         self.runner = None
+        self.node = None                   # 雙機連線；開發者版用它找第二台的位址
         self.thread = None
         self.error = ""
         self._lock = threading.Lock()
@@ -1605,6 +1868,9 @@ class Engine:
         settings["MODE"] = "ATTACKER"
         settings["WINDOW_TITLE"] = self.profile["window_title"]
         settings["NETWORK"]["ENABLED"] = self.profile["link"]
+        link = profiles.load_user()["link"]
+        if link["on"]:                     # 第二台用 NN小助手時，配對碼要和它的設定一致
+            settings["NETWORK"].update(PAIR_CODE=f"nn-{link['code']}", PEER_IP=link["ip"].strip())
         return settings
 
     def _work(self):
@@ -1615,7 +1881,7 @@ class Engine:
             settings = self._settings()
             mode = settings["MODE"]
             with dual.only_one(mode):
-                node = dual.open_link(settings, mode)
+                node = self.node = dual.open_link(settings, mode)
                 self.take_profile()
                 kind = NNLooter if mode == "LOOTER" else NNRunner
                 runner = kind(self, profiles.core_config(self.profile), settings, node)
@@ -1630,7 +1896,7 @@ class Engine:
             self.error = f"{type(exc).__name__}：{exc}"
             log.exception("程式執行失敗：%s", exc)
         finally:
-            self.runner = None
+            self.runner = self.node = None
             if node is not None:
                 node.close()
             while not self.jobs.empty():

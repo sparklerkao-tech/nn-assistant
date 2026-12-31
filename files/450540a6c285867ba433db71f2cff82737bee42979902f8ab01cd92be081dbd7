@@ -8,15 +8,17 @@
 import os
 import subprocess
 import sys
+import time
 from subprocess import TimeoutExpired  # noqa: F401 給發布頁面判斷上傳逾時
 
 import updater
 from updater import (  # noqa: F401
-    RESTART, UpdateError, is_developer, make_installer, mark_ok, publish,
-    source_repo, stage_online, valid_repo, version_text,
+    PULL_DIR, RESTART, RemoteServer, UpdateError, is_developer, make_installer, mark_ok,
+    publish, pull_logs, push, source_repo, stage_online, valid_repo, version_text,
 )
 
 BASE_DIR = updater.BASE_DIR
+REMOTE_PORT = 47800 + updater.REMOTE_PORT_OFFSET   # 和舊小工具相同，防火牆不用重新設定
 
 updater.TITLE = "NN小助手"
 updater.TOOL = "nn_app.pyw"
@@ -35,6 +37,7 @@ updater.STAGE_DIR = updater.WORK_DIR / "staging"
 updater.BACKUP_DIR = updater.WORK_DIR / "backup"
 updater.STATE_FILE = updater.WORK_DIR / "state.json"
 updater.OK_FILE = updater.WORK_DIR / "ok"
+updater.RESUME_FILE = updater.WORK_DIR / "resume"
 
 
 def new_release():
@@ -57,6 +60,27 @@ def new_version():
     return release.get("version", 0) if isinstance(release, dict) else release
 
 
+def ask_resume():
+    """遠端更新前正在執行，更新後要接著跑。"""
+    updater.WORK_DIR.mkdir(exist_ok=True)
+    updater.RESUME_FILE.touch()
+
+
+def take_resume():
+    """剛完成遠端更新、而且更新前正在執行時回傳 True；只會有效一次。"""
+    try:
+        fresh = time.time() - updater.RESUME_FILE.stat().st_mtime < 120
+        updater.RESUME_FILE.unlink()
+        return fresh
+    except OSError:
+        return False
+
+
+def second_log(host):
+    """第二台最近一次取回的執行紀錄。"""
+    return PULL_DIR / host / "logs" / "nn_assistant.log"
+
+
 def installed_text():
     return version_text()
 
@@ -70,4 +94,4 @@ def restart_code():
 
 
 if __name__ == "__main__":
-    updater.launch()
+    updater.main()                         # 加上 logs <IP> 可以直接取回第二台的紀錄

@@ -991,12 +991,19 @@ class Learner:
             return min(short, key=count.get) if short else random.choice(arms)
         return self.best(context, arms, default)[0]
 
-    def record(self, context, arm, score):
-        stat = self.data.setdefault(context, {}).setdefault(arm, [0, 0.0, 0.0])
-        n = stat[0] = min(stat[0] + 1, self.WINDOW)
+    @staticmethod
+    def add(stat, score, window):
+        """把一次成績併入 [次數, 平均, 變異數]。"""
+        n = stat[0] = min(stat[0] + 1, window)
         delta = score - stat[1]
         stat[1] += delta / n
         stat[2] = (1 - 1 / n) * (stat[2] + delta * delta / n)
+
+    def record(self, context, arm, score):
+        self.add(
+            self.data.setdefault(context, {}).setdefault(arm, [0, 0.0, 0.0]),
+            score, self.WINDOW,
+        )
         self.updates += 1
         self.save()
 
@@ -1179,7 +1186,7 @@ class QARunner:
             raise ActionInterrupted
 
         self.repeat_held()
-        frame = self.vision.grab()
+        frame = self.frame = self.vision.grab()
         visible, score = self.vision.popup_visible(frame)
         self.last_popup_check = time.monotonic()
 

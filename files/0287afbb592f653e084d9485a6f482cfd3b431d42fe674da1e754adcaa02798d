@@ -652,6 +652,7 @@ def default_user():
         "link": {"on": False, "code": 1, "ip": ""},
         "keys": {ATTACK: {}, LOOT: {}},
         "discord": {"on": False, "webhook": ""},    # 只存在這台電腦，不會發布
+        "remote": False,                   # 允許開發者電腦更新這台並讀取紀錄
     }
 
 
@@ -668,6 +669,13 @@ def save_discord(**changes):
     """開發者版的設定頁使用；其他個人設定維持不變。"""
     user = load_user()
     user["discord"].update(changes)
+    save_user(user)
+
+
+def save_peer(ip):
+    """開發者版填寫第二台的 IP；其他個人設定維持不變。"""
+    user = load_user()
+    user["link"]["ip"] = ip
     save_user(user)
 
 
@@ -727,6 +735,7 @@ def load_user():
         }
         discord = user["discord"]
         user["discord"] = {"on": bool(discord["on"]), "webhook": str(discord["webhook"])}
+        user["remote"] = user["remote"] is True
         if user["mode"] not in (ATTACK, LOOT):
             user["mode"] = ATTACK
         return user
