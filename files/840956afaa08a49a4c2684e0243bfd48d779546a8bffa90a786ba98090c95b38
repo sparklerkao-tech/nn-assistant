@@ -118,6 +118,9 @@ CONFIG = {
     "MOVE_SETTLE_TIME": 0.2,           # 放開方向鍵後，等角色停穩的秒數
     "MOVE_TIMEOUT": 15.0,              # 單次定位最長秒數
     "MOVE_STUCK_TIME": 1.5,            # 按住方向鍵這麼久位置都沒變，視為被擋住
+    "WALK_SPEED_MAP_PX": 10.0,         # 走路每秒移動的小地圖像素，執行時會自動校正
+    "WALK_BRAKE_MAP_PX": 1.0,          # 放開方向鍵後還會往前滑的距離，執行時會自動校正
+    "WALK_LOOK_INTERVAL": 0.3,         # 走路途中每隔幾秒檢查一次菁英怪
     "PATROL_STEP_TIME": 0.4,           # 讀不到小地圖時，每次移動的秒數
     "PATROL_STEP_GAP": 0.1,            # 讀不到小地圖時，兩次移動的間隔秒數
     "LOG_EVERY_N_ATTACKS": 10,
@@ -1042,6 +1045,10 @@ class QARunner:
 
         self.home_x = None
         self.map_x = None
+        self.read_at = 0.0                 # 最近一次只讀位置的時間
+        self.walk_speed = cfg["WALK_SPEED_MAP_PX"]
+        self.walk_brake = cfg["WALK_BRAKE_MAP_PX"]
+        self.walk_stop = None              # 放開方向鍵時推算的 (位置, 方向)
         self.home_tries = 0
         self.station = 0
         self.hold_left = 0
@@ -1594,8 +1601,10 @@ class QARunner:
             direction = 1 if diff > 0 else -1
             key = self.cfg["KEY_RIGHT"] if diff > 0 else self.cfg["KEY_LEFT"]
 
-            if abs(diff) <= tolerance + 1:
-                self.move(key, self.cfg["MOVE_TAP_TIME"])
+            # 比煞車距離還近時，按住再放一定會走過頭，改成短按
+            if abs(diff) <= max(tolerance + 1, self.walk_brake + 1):
+                push = 0.6 * (abs(diff) - self.walk_brake) / self.walk_speed
+                self.move(key, max(self.cfg["MOVE_TAP_TIME"], push))
             else:
                 result = self.walk_until(key, target, direction, deadline)
                 if result == "elite":
@@ -1605,32 +1614,93 @@ class QARunner:
                     return True
 
             self.wait(self.cfg["MOVE_SETTLE_TIME"])
+            self.learn_brake()
 
         log.warning("[定位] 未能在時限內抵達%s，在目前位置攻擊", name)
         return True
 
     def walk_until(self, key, target, direction, deadline):
-        last_x = self.map_x
-        last_change = time.monotonic()
+        """走到目標前就放開方向鍵，讓角色剛好滑到定點。
+
+        擷取和辨識都要時間，看到「到了」才放開一定會走過頭，所以用走路速度推算
+        現在的位置，並扣掉放開後還會滑行的距離。
+        """
+        x = last_x = self.map_x            # x：最近一次讀到的位置，seen：讀到的時間
+        seen = last_change = last_look = time.monotonic()
+        first = None                       # 開始移動後的第一個位置，用來量速度
+        cost = 0.1                         # 完整看一次畫面要多久
+
+        def left():
+            """推算現在離該放開的位置還有多遠；讀不到黃點時也照樣推算。"""
+            gone = self.walk_speed * (time.monotonic() - seen)
+            return (target - x) * direction - gone - self.walk_brake
 
         with self.hold(key):
             while time.monotonic() < deadline:
-                if self.update_elite(self.look()):
-                    return "elite"
+                now = read_at = time.monotonic()
+                # 完整檢查會停頓，快到的時候不做；停下來之後 move_to 會再檢查
+                if (
+                    now - last_look >= self.cfg["WALK_LOOK_INTERVAL"]
+                    and left() > self.walk_speed * cost * 2
+                ):
+                    objects = self.look()
+                    last_look = time.monotonic()
+                    cost = max(cost * 0.8, last_look - now)
+                    if self.elite_active or self.has_elite(objects):
+                        # 確認目標要連看好幾次，離終點近就先停下來再確認
+                        near = left() <= self.walk_speed * (cost * 3 + 0.2)
+                        if near and not self.elite_active:
+                            return "done"
+                        if self.update_elite(objects):
+                            return "elite"
+                        continue           # 確認花了時間，位置要重新讀
+                else:
+                    self.glance_position()
+                    read_at = self.read_at
 
-                now = time.monotonic()
                 if self.map_x is not None:
-                    if (target - self.map_x) * direction <= 0.5:
-                        return "done"
-                    if abs(self.map_x - last_x) >= 1:
-                        last_x, last_change = self.map_x, now
+                    x, seen = self.map_x, read_at
+                    if abs(x - last_x) >= 1:
+                        last_x, last_change = x, read_at
+                        if first is None:
+                            first = x, read_at
+                        elif abs(x - first[0]) >= 3 and read_at > first[1]:
+                            speed = abs(x - first[0]) / (read_at - first[1])
+                            speed = min(30.0, max(4.0, speed))
+                            self.walk_speed += 0.2 * (speed - self.walk_speed)
 
-                if now - last_change > self.cfg["MOVE_STUCK_TIME"]:
+                if left() <= 0:
+                    if first:
+                        gone = self.walk_speed * (time.monotonic() - seen)
+                        self.walk_stop = x + direction * gone, direction
+                    return "done"
+
+                if time.monotonic() - last_change > self.cfg["MOVE_STUCK_TIME"]:
                     return "stuck"
 
                 time.sleep(0.005)
 
         return "done"
+
+    def glance_position(self):
+        """只讀小地圖位置，不做辨識；測謊與視窗檢查照常進行。"""
+        self.check_interrupt()
+        self.read_at = time.monotonic()
+        self.frame = self.vision.grab()
+        self.map_x = self.minimap.player_x(self.frame)
+
+    def learn_brake(self):
+        """停穩後比對放開時的位置，校正滑行距離。"""
+        stop, self.walk_stop = self.walk_stop, None
+        if stop is None:
+            return
+        self.glance_position()
+        if self.map_x is None:
+            return
+        slide = (self.map_x - stop[0]) * stop[1]
+        if -2 <= slide <= 8:               # 被怪物撞開之類的不算
+            self.walk_brake += 0.4 * (slide - self.walk_brake)
+            self.walk_brake = min(6.0, max(0.0, self.walk_brake))
 
     def handle_normal(self):
         self.set_state(State.NORMAL_LOOP)

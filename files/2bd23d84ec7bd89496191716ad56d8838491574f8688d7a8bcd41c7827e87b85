@@ -11,6 +11,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import time
 from pathlib import Path
 
 import qa_dual as dual
@@ -24,6 +25,7 @@ CONTENT_FILE = BASE_DIR / "nn_content.json"
 USER_FILE = BASE_DIR / "nn_user.json"
 TEAM_FILE = BASE_DIR / "nn_team.json"
 JOBS_FILE = BASE_DIR / "nn_jobs.json"
+JOBS_KEEP = 30                             # 職業技能保留幾份舊檔
 LOOT_DIR = dual.LOG_DIR / "loot_maps"       # 客戶端展開撿物路線的位置
 ICON_PATTERN = re.compile(r"ui_templates/[A-Za-z0-9_]+\.png")
 UNUSED = "-"                               # 客戶選擇「沒有這個技能」
@@ -337,13 +339,17 @@ def save(name, profile):
     PROFILE_DIR.mkdir(exist_ok=True)
     jobs = load_jobs()
     jobs[profile["job"]] = job_of(profile)
-    write_json(JOBS_FILE, jobs)
+    write_jobs(jobs)
     write_json(path_of(name), profile)
 
 
 def load(name):
     """技能以職業檔為準，所以在任何一張地圖改了技能，其他地圖也會一起更新。"""
-    profile = normalize(json.loads(path_of(name).read_text(encoding="utf-8-sig")))
+    return with_job(normalize(json.loads(path_of(name).read_text(encoding="utf-8-sig"))))
+
+
+def with_job(profile):
+    """換上職業檔裡的技能；沒有職業檔時維持原樣。"""
     jobs = load_jobs()
     if jobs:
         job = profile["job"] if profile["job"] in jobs else next(iter(jobs))
@@ -367,10 +373,50 @@ def load_jobs():
     return {str(k): {"attack": v["attack"], "skills": v["skills"]} for k, v in jobs.items()}
 
 
+def write_jobs(jobs):
+    """改寫職業技能前先留下原本的內容，改錯或被蓋掉時才救得回來。"""
+    try:
+        old = JOBS_FILE.read_bytes()
+    except FileNotFoundError:
+        old = None
+    write_json(JOBS_FILE, jobs)
+    if old is None or old == JOBS_FILE.read_bytes():
+        return
+    folder = JOBS_FILE.parent / "nn_backups"
+    folder.mkdir(exist_ok=True)
+    (folder / f"nn_jobs_{time.strftime('%Y%m%d_%H%M%S')}.json").write_bytes(old)
+    for path in sorted(folder.glob("nn_jobs_*.json"))[:-JOBS_KEEP]:
+        path.unlink(missing_ok=True)
+
+
 def delete_job(name):
     jobs = load_jobs()
     jobs.pop(name, None)
-    write_json(JOBS_FILE, jobs)
+    write_jobs(jobs)
+
+
+def lost_items(old, maps, team, jobs):
+    """和上次發布的內容相比少了什麼，讓使用者在送出前發現被誤刪的設定。"""
+    out = [f"地圖「{m['name']}」" for m in old["maps"] if m["name"] not in maps]
+    for title, before, after in (
+        ("", old["jobs"], {k: v["skills"] for k, v in jobs.items()}),
+        ("撿物職業 ", old["team"]["jobs"], team["jobs"]),
+    ):
+        for job, skills in before.items():
+            skills = skills["skills"] if isinstance(skills, dict) else skills
+            if job not in after:
+                out.append(f"{title}職業「{job}」")
+                continue
+            now = {s["name"]: s for s in after[job]}
+            for skill in skills:
+                name = skill["name"]
+                if name not in now:
+                    out.append(f"{title}{job}的技能「{name}」")
+                elif skill.get("ally") and not now[name].get("ally"):
+                    out.append(f"{title}{job}「{name}」的「給隊友」")
+                elif any(skill.get(k) and not now[name].get(k) for k in ("icon", "picture")):
+                    out.append(f"{title}{job}「{name}」的圖示")
+    return out
 
 
 def jobs_problems(jobs):
@@ -412,9 +458,9 @@ def load_last():
             return name, load(name), ""
         except (OSError, ValueError) as exc:
             fallback = f"{name}（還原預設）"
-            return fallback, default_profile(), f"設定檔「{name}」無法使用，已改用預設值：{exc}"
+            return fallback, with_job(default_profile()), f"設定檔「{name}」無法使用，已改用預設值：{exc}"
 
-    profile = default_profile()
+    profile = with_job(default_profile())  # 不能用預設技能蓋掉已經設定好的職業
     learned = learned_maps()
     if len(learned) == 1:                  # 先前只學過一張地圖，直接沿用它的名稱
         (name, profile["title"]), = learned.items()

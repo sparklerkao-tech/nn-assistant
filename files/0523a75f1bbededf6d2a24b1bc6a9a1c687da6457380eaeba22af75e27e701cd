@@ -40,12 +40,12 @@
    "job": "英雄",
    "attack": {
     "area": {
-     "name": "範圍攻擊技能",
-     "icon": ""
+     "name": "虎咆嘯",
+     "icon": "ui_templates/hero_tiger.png"
     },
     "single": {
-     "name": "單體攻擊技能",
-     "icon": ""
+     "name": "無雙劍舞-改",
+     "icon": "ui_templates/hero_blade.png"
     }
    },
    "keys": {
@@ -373,12 +373,12 @@
   "英雄": {
    "attack": {
     "area": {
-     "name": "範圍攻擊技能",
-     "icon": ""
+     "name": "虎咆嘯",
+     "icon": "ui_templates/hero_tiger.png"
     },
     "single": {
-     "name": "單體攻擊技能",
-     "icon": ""
+     "name": "無雙劍舞-改",
+     "icon": "ui_templates/hero_blade.png"
     }
    },
    "skills": [
@@ -390,19 +390,7 @@
      "cooldown": 0.0,
      "lead": 10.0,
      "icon": "ui_templates/buff_c.png",
-     "picture": "",
-     "when": "keep",
-     "ally": false
-    },
-    {
-     "name": "楓葉祝福",
-     "enabled": true,
-     "key": "d",
-     "duration": 900.0,
-     "cooldown": 0.0,
-     "lead": 10.0,
-     "icon": "ui_templates/buff_d.png",
-     "picture": "",
+     "picture": "ui_templates/hero_booster.png",
      "when": "keep",
      "ally": false
     },
@@ -414,19 +402,91 @@
      "cooldown": 0.0,
      "lead": 10.0,
      "icon": "ui_templates/buff_v.png",
-     "picture": "",
+     "picture": "ui_templates/hero_combo.png",
      "when": "both",
      "ally": false
     },
     {
-     "name": "無敵金鐘罩",
+     "name": "無敵金鐘罩-改",
      "enabled": true,
      "key": "end",
      "duration": 600.0,
      "cooldown": 0.0,
      "lead": 10.0,
      "icon": "ui_templates/buff_end.png",
+     "picture": "ui_templates/hero_invincible.png",
+     "when": "keep",
+     "ally": true
+    },
+    {
+     "name": "鬥氣爆發",
+     "enabled": false,
+     "key": "1",
+     "duration": 60.0,
+     "cooldown": 180.0,
+     "lead": 10.0,
+     "icon": "ui_templates/hero_enrage_buff.png",
+     "picture": "ui_templates/hero_enrage.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "楓葉祝福",
+     "enabled": true,
+     "key": "d",
+     "duration": 900.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/buff_d.png",
+     "picture": "ui_templates/hero_maple.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "500%經驗加成",
+     "enabled": true,
+     "key": "9",
+     "duration": 900.0,
+     "cooldown": 0.0,
+     "lead": 0.0,
+     "icon": "ui_templates/icon_1798619866110.png",
      "picture": "",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "自身強化",
+     "enabled": false,
+     "key": "1",
+     "duration": 300.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/hero_focus_buff.png",
+     "picture": "ui_templates/hero_focus.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "激勵",
+     "enabled": false,
+     "key": "1",
+     "duration": 160.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/hero_rage_buff.png",
+     "picture": "ui_templates/hero_rage.png",
+     "when": "keep",
+     "ally": false
+    },
+    {
+     "name": "反射之盾",
+     "enabled": false,
+     "key": "1",
+     "duration": 90.0,
+     "cooldown": 0.0,
+     "lead": 10.0,
+     "icon": "ui_templates/hero_reflect_buff.png",
+     "picture": "ui_templates/hero_reflect.png",
      "when": "keep",
      "ally": false
     }
