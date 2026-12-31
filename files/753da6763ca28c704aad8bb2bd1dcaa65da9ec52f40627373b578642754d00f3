@@ -1048,7 +1048,7 @@ class QARunner:
         self.read_at = 0.0                 # 最近一次只讀位置的時間
         self.walk_speed = cfg["WALK_SPEED_MAP_PX"]
         self.walk_brake = cfg["WALK_BRAKE_MAP_PX"]
-        self.walk_stop = None              # 放開方向鍵時推算的 (位置, 方向)
+        self.walk_stop = None              # 這趟走路的 (目標, 方向)
         self.home_tries = 0
         self.station = 0
         self.hold_left = 0
@@ -1671,8 +1671,7 @@ class QARunner:
 
                 if left() <= 0:
                     if first:
-                        gone = self.walk_speed * (time.monotonic() - seen)
-                        self.walk_stop = x + direction * gone, direction
+                        self.walk_stop = target, direction
                     return "done"
 
                 if time.monotonic() - last_change > self.cfg["MOVE_STUCK_TIME"]:
@@ -1690,16 +1689,16 @@ class QARunner:
         self.map_x = self.minimap.player_x(self.frame)
 
     def learn_brake(self):
-        """停穩後比對放開時的位置，校正滑行距離。"""
+        """停穩後比對目標：走過頭就提早放開，沒走到就晚一點放開。"""
         stop, self.walk_stop = self.walk_stop, None
         if stop is None:
             return
         self.glance_position()
         if self.map_x is None:
             return
-        slide = (self.map_x - stop[0]) * stop[1]
-        if -2 <= slide <= 8:               # 被怪物撞開之類的不算
-            self.walk_brake += 0.4 * (slide - self.walk_brake)
+        over = (self.map_x - stop[0]) * stop[1]
+        if -4 <= over <= 8:                # 被怪物撞開之類的不算
+            self.walk_brake += 0.35 * over
             self.walk_brake = min(6.0, max(0.0, self.walk_brake))
 
     def handle_normal(self):
