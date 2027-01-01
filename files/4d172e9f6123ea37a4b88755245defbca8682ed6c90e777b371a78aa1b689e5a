@@ -912,12 +912,12 @@ class NNRunner(MapGuard, dual.AttackerRunner):
                 log.info("[狀態2] 接近目標：距離 %.0f px，往%s", abs(dx), side)
             self.stage, self.action = APPROACH, f"往{side}接近目標"
             self.next_text = "進入攻擊距離後開始攻擊"
-            self.move(toward, self.cfg["ELITE_MOVE_STEP"])
+            self.approach(toward, 1 if dx > 0 else -1)
             return
 
         if self.need_turn(dx):
             self.stage, self.action = POSITION, f"轉向{side}側"
-            self.tap(toward)
+        self.turn_to(dx)
 
         log.info("[狀態2] 持續攻擊：距離 %.0f px", abs(dx))
         self.stage, self.action = ATTACK, "持續攻擊目標"

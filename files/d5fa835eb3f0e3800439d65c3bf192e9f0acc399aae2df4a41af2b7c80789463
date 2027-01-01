@@ -925,6 +925,27 @@ class SupportBuffWatch:
             )
 
     remote_updates = None
+    remote_stats, next_stats = None, 0.0
+    CHASE_NAMES = {
+        "picked": "撿到", "gone": "到了已不在", "timeout": "逾時", "fell": "掉下平台", "lost": "誤判",
+    }
+
+    def log_remote_stats(self, stats):
+        """第二台的撿物成績寫進這台的紀錄，不用另外連過去拿。"""
+        now = time.monotonic()
+        if not isinstance(stats, dict) or stats == self.remote_stats or now < self.next_stats:
+            return
+        self.remote_stats, self.next_stats = stats, now + 60
+        chases = [
+            f"{name} {int(stats['chases'][kind][0])} 次／平均 "
+            f"{float(stats['chases'][kind][1]) / max(1, int(stats['chases'][kind][0])):.1f} 秒"
+            for kind, name in self.CHASE_NAMES.items() if kind in stats["chases"]
+        ]
+        log.info(
+            "[第二台撿物] 撿到 %d、漏掉 %d；爬繩成功 %d、失敗 %d；追道具：%s",
+            int(stats["picked"]), int(stats["missed"]), int(stats["climb_ok"]),
+            int(stats["climb_fail"]), "、".join(chases) or "還沒有",
+        )
 
     def save_remote_rl_status(self, msg):
         status = {
@@ -933,6 +954,7 @@ class SupportBuffWatch:
             "loot_updates": int(msg.get("loot_updates", 0)),
             "loot_states": int(msg.get("loot_states", 0)),
         }
+        self.log_remote_stats(msg.get("stats"))
         if status["loot_updates"] == self.remote_updates:
             return                         # 沒有新成績就不重複記錄
         self.remote_updates = status["loot_updates"]
@@ -1931,6 +1953,7 @@ class LootScore:
         self.path = path or LOG_DIR / "loot_scores.json"
         self.maps = {}
         self.picked = self.missed = 0      # 這次執行
+        self.climbs = [0, 0]               # 這次執行爬繩成功、失敗幾次
         self.climb_points = 0
         self.saved = time.monotonic()
 
@@ -2044,6 +2067,7 @@ class LootScore:
 
     def climbed(self, name, rope, way, success, first):
         """記下從 way（哪一側, 實際距離）起跳的結果並計分，回傳加減的分數。"""
+        self.climbs[0 if success else 1] += 1
         item = self.rope(name, rope)
         count = item["ways"].setdefault(f"{way[0]},{way[1]}", [0, 0])
         count[:] = [round(c * self.CLIMB_FADE, 3) for c in count]
@@ -2510,6 +2534,7 @@ class LooterRunner:
         self.ropes = MapBook()
         self.reader = None
         self.score = LootScore()
+        self.chases = {}                   # 追道具的結果：{結果: (次數, 總秒數)}
         self.tactics = (                  # 撿物做法的學習；和 F2 路線學習（learner）分開
             qa.Learner(LOG_DIR / "loot_learn.json")
             if self.options.get("RL_ENABLED", True) else None
@@ -2753,6 +2778,11 @@ class LooterRunner:
             loot_updates=self.tactics.updates if self.tactics else 0,
             loot_states=len(self.tactics.data) if self.tactics else 0,
             loot_best_q=0.0,               # 舊版主機仍會讀取這個欄位
+            stats={
+                "picked": self.score.picked, "missed": self.score.missed,
+                "climb_ok": self.score.climbs[0], "climb_fail": self.score.climbs[1],
+                "chases": {k: [n, round(s, 1)] for k, (n, s) in self.chases.items()},
+            },
         )
 
     def observe(self):
@@ -3583,7 +3613,10 @@ class LooterRunner:
 
     def chase(self, world, floor_y, sure=False):
         """撿一個道具；沒撿到而且還在的會留在記憶中，之後再來。"""
+        began = time.monotonic()
         result, world = self.chase_item(world, floor_y, sure)
+        count, seconds = self.chases.get(result, (0, 0.0))
+        self.chases[result] = count + 1, seconds + time.monotonic() - began
         if result == "gone":
             for entry in self.elsewhere:
                 if abs(entry[0] - world) <= 60 and abs(entry[1] - floor_y) <= 3:
@@ -3738,7 +3771,14 @@ class LooterRunner:
                     arrived = None if near else arrived or now
 
                     if gone >= 5 and self.reader is not None:
-                        if now - arrived > 0.8:        # 訊息會晚一點出現
+                        # 訊息會晚一點出現；旁邊還有別本時不在原地等，邊走邊等訊息
+                        others = foot and any(
+                            abs(self.world_x(i, foot) - world) > 60
+                            and not self.is_ignored(self.world_x(i, foot), floor_y)
+                            and not self.blocked(self.world_x(i, foot), floor_y)
+                            for i in self.same_floor(items, foot)
+                        )
+                        if now - arrived > (0.25 if others else 0.8):
                             return self.at_spot(), world
                     elif gone >= 5:
                         if seen:
