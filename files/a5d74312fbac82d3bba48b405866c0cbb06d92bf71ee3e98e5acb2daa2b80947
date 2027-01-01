@@ -2510,7 +2510,7 @@ class LooterRunner:
         self.ropes = MapBook()
         self.reader = None
         self.score = LootScore()
-        self.learner = (
+        self.tactics = (                  # 撿物做法的學習；和 F2 路線學習（learner）分開
             qa.Learner(LOG_DIR / "loot_learn.json")
             if self.options.get("RL_ENABLED", True) else None
         )
@@ -2750,8 +2750,8 @@ class LooterRunner:
         self.next_rl_report = now + 10.0
         self.node.send(
             "RL_STATUS",
-            loot_updates=self.learner.updates if self.learner else 0,
-            loot_states=len(self.learner.data) if self.learner else 0,
+            loot_updates=self.tactics.updates if self.tactics else 0,
+            loot_states=len(self.tactics.data) if self.tactics else 0,
             loot_best_q=0.0,               # 舊版主機仍會讀取這個欄位
         )
 
@@ -3616,22 +3616,22 @@ class LooterRunner:
         arms = self.MOVE_ARMS if far else self.STOP_ARMS
         size = "近" if distance < self.TELEPORT_MIN_DISTANCE else "中" if distance < 400 else "遠"
         context = f"{self.map_name()}|{size}|{'move' if far else 'stop'}"
-        if self.learner is None:
+        if self.tactics is None:
             return context, arms[0]
-        return context, self.learner.choose(context, arms, arms[0])
+        return context, self.tactics.choose(context, arms, arms[0])
 
     def score_chase(self, context, tactic, result, seconds, distance):
         """用「實際花的時間／預期時間」當成績；分不出有沒有撿到的不列入。"""
-        if self.learner is None or result not in ("picked", "timeout", "fell"):
+        if self.tactics is None or result not in ("picked", "timeout", "fell"):
             return
         expected = 1.0 + distance / self.WALK_SPEED_PX
         cost = min(self.FAIL_COST, seconds / expected) if result == "picked" else self.FAIL_COST
-        self.learner.record(context, tactic, -cost)
-        if self.learner.updates % 10 == 0:
+        self.tactics.record(context, tactic, -cost)
+        if self.tactics.updates % 10 == 0:
             arms = self.MOVE_ARMS if tactic in self.MOVE_ARMS else self.STOP_ARMS
-            best, gain = self.learner.best(context, arms, arms[0])
+            best, gain = self.tactics.best(context, arms, arms[0])
             log.info(
-                "[學習-撿物] 累積 %d 次；%s 目前最佳做法 %s%s", self.learner.updates, context,
+                "[學習-撿物] 累積 %d 次；%s 目前最佳做法 %s%s", self.tactics.updates, context,
                 best, f"（省下預期時間的 {100 * gain:.0f}%）" if gain else "",
             )
 

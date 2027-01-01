@@ -5,8 +5,8 @@
 其他電腦只用下面的公鑰驗證，簽章或雜湊不符的檔案一律不安裝。
 
 開發者也可以用指令操作：
-    python updater.py logs 192.168.1.67     取回另一台的紀錄
-    python updater.py push 192.168.1.67     更新另一台
+    python updater.py logs <另一台 IP>     取回另一台的紀錄
+    python updater.py push <另一台 IP>     更新另一台
 """
 
 import calendar
