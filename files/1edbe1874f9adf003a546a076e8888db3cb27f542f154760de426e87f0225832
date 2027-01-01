@@ -778,6 +778,7 @@ class SupportBuffWatch:
         self.expires = dict.fromkeys(self.skills, 0.0)
         self.hold_until = dict.fromkeys(self.skills, 0.0)
         self.request = dict.fromkeys(self.skills)
+        self.refused = set()               # 輔助端沒有啟用的技能；只記錄一次，避免洗版
         self.pos = None
         self.next_scan = 0.0
         # 反過來幫撿物角色補的技能
@@ -860,6 +861,12 @@ class SupportBuffWatch:
             elif msg["type"] == "BUFF_GIVEUP":
                 self.request[name] = None
                 self.hold_until[name] = now + self.retry_wait
+                if msg.get("off"):
+                    if name not in self.refused:
+                        self.refused.add(name)
+                        log.info("[連動] 輔助端沒有開啟 %s，開啟後會自動補", name)
+                    continue
+                self.refused.discard(name)
                 log.warning(
                     "[連動] 輔助端無法補上 %s，%.0f 秒後再請求",
                     name, self.retry_wait,
@@ -885,6 +892,7 @@ class SupportBuffWatch:
 
             if present:
                 self.missing[name] = 0
+                self.refused.discard(name)
                 if self.request[name] is not None:
                     log.info("[連動] %s 已生效", name)
                     self.request[name] = None
@@ -904,10 +912,11 @@ class SupportBuffWatch:
 
             if self.request[name] is None:
                 self.request[name] = uuid.uuid4().hex[:8]
-                log.info(
-                    "[連動] %s 消失，請求補 Buff（小地圖 %.0f, %.0f）",
-                    name, *self.pos,
-                )
+                if name not in self.refused:
+                    log.info(
+                        "[連動] %s 消失，請求補 Buff（小地圖 %.0f, %.0f）",
+                        name, *self.pos,
+                    )
 
             # 未生效前持續重送：可容忍 UDP 掉封包，座標也保持最新
             self.node.send(
@@ -2525,6 +2534,7 @@ class LooterRunner:
         self.requests = {}
         self.finished = set()
         self.confirmed = set()
+        self.refused = set()               # 隊友請求過、但這台沒有開啟的技能
         self.busy = False                  # 會合中或爬繩中，不被新的請求打斷
         self.ignored = []                  # (世界 X, 樓層 Y, 到期時間)
         self.failed = []                   # 追不到的位置 (世界 X, 樓層 Y)
@@ -2687,12 +2697,16 @@ class LooterRunner:
                 self.confirmed.add(req)
             elif msg["type"] == "REQUEST_BUFF" and req in self.finished:
                 if req not in self.confirmed:   # 先前的放棄通知可能掉封包，補送
-                    self.node.send("BUFF_GIVEUP", skill=name, req=req)
+                    self.node.send(
+                        "BUFF_GIVEUP", skill=name, req=req, off=name not in self.buffs
+                    )
             elif msg["type"] == "REQUEST_BUFF":
                 if name not in self.buffs:
                     self.finished.add(req)
-                    self.node.send("BUFF_GIVEUP", skill=name, req=req)
-                    log.error("[連動] 本機 SUPPORT_BUFFS 沒有啟用「%s」", name)
+                    self.node.send("BUFF_GIVEUP", skill=name, req=req, off=True)
+                    if name not in self.refused:
+                        self.refused.add(name)
+                        log.info("[連動] 隊友請求「%s」，這台沒有開啟，不會施放", name)
                     continue
 
                 self.requests[name] = {

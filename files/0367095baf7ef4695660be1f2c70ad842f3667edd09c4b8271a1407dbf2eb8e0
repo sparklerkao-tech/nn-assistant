@@ -420,22 +420,15 @@ def lost_items(old, maps, team, jobs):
 
 
 def jobs_problems(jobs):
-    """回傳 (不能發布的原因, 只需留意的事項)。"""
-    errors, notes = [], []
+    """回傳不能發布的原因；沒有圖示的技能客戶會看到文字，不影響發布。"""
+    errors = []
     if not jobs:
         errors.append("還沒有任何職業")
     for name, job in jobs.items():
-        missing = []
         for item in [*job["attack"].values(), *job["skills"]]:
-            if not item["icon"]:
-                missing.append(item["name"])
-            elif not publishable(item["icon"]):
+            if any(item.get(k) and not publishable(item[k]) for k in ("icon", "picture")):
                 errors.append(f"{name}：「{item['name']}」的圖示請重新選擇")
-            if item.get("picture") and not publishable(item["picture"]):
-                errors.append(f"{name}：「{item['name']}」的圖示請重新選擇")
-        if missing:
-            notes.append(f"{name}：{'、'.join(missing)} 還沒有圖示，客戶只會看到文字")
-    return errors, notes
+    return errors
 
 
 def remember(name):
@@ -487,10 +480,15 @@ def default_team():
     return {"item_name": "", "confidence": 0.35, "jobs": {DEFAULT_LOOTER: []}}
 
 
+def job_skills(team, job):
+    """這個撿物職業啟用的技能；關閉的只保留設定，兩台都不會使用。"""
+    return [s for s in team["jobs"][job] if s["enabled"]]
+
+
 def team_skills(team):
-    """所有撿物職業的技能；打怪角色不知道對方的職業，所以全部監看。"""
+    """所有撿物職業啟用的技能；打怪角色不知道對方的職業，所以全部監看。"""
     out = {}
-    for skill in (s for skills in team["jobs"].values() for s in skills):
+    for skill in (s for job in team["jobs"] for s in job_skills(team, job)):
         out.setdefault((skill["name"], skill["use"]), skill)
     return list(out.values())
 
@@ -523,7 +521,8 @@ def normalize_team(data):
     team["jobs"] = {
         str(job): [
             {
-                "name": str(s["name"]), "use": s["use"], "duration": float(s["duration"]),
+                "name": str(s["name"]), "enabled": s.get("enabled", True) is True,
+                "use": s["use"], "duration": float(s["duration"]),
                 "icon": str(s.get("icon", "")), "picture": str(s.get("picture", "")),
             }
             for s in skills
@@ -603,8 +602,8 @@ def publishable(icon):
 
 
 def publish_problems(maps):
-    """回傳 (不能發布的原因, 只需留意的事項)；maps 為 {名稱: 設定}。"""
-    errors, notes, seen = [], [], []
+    """回傳不能發布的原因；maps 為 {名稱: 設定}。"""
+    errors, seen = [], []
 
     for name, profile in maps.items():
         errors += [f"{name}：{text}" for text in problems(profile)]
@@ -618,12 +617,7 @@ def publish_problems(maps):
             if dual.MapBook.similar(mask, known) >= dual.MapBook.SIMILAR:
                 errors.append(f"{name}：和「{other}」是同一張地圖")
         seen.append((name, mask))
-
-        if active_route(profile)["mode"] == "relative":
-            notes.append(f"{name}：路線以開始時的位置為起點，客戶必須先站到正確的位置")
-        if find_loot(profile["title"]) is None:
-            notes.append(f"{name}：沒有撿物路線，客戶在這張地圖只能打怪")
-    return errors, notes
+    return errors
 
 
 def write_content(maps, team, jobs):
@@ -739,7 +733,7 @@ def skill_slots(content, user):
         out += [
             (f"skill:{s['name']}", s["name"], s["picture"] or s["icon"],
              PICK if linked or s["use"] == SELF else OFF)
-            for s in team["jobs"][loot_job(content, user)]
+            for s in job_skills(team, loot_job(content, user))
         ]
     else:
         job = content["jobs"].get(user["job"])
@@ -876,7 +870,7 @@ def client_settings(content, user):
 
     def skills(use, mine):
         """mine：由這台施放的技能，沒有設定就停用；對方施放的只需要監看。"""
-        source = team["jobs"][loot_job(content, user)] if loot else team_skills(team)
+        source = job_skills(team, loot_job(content, user)) if loot else team_skills(team)
         out = []
         for skill in source:
             if skill["use"] != use:

@@ -596,6 +596,7 @@
    "主教": [
     {
      "name": "神聖祈禱",
+     "enabled": true,
      "use": "support",
      "duration": 180.0,
      "icon": "ui_templates/bishop_prayer_buff.png",
@@ -603,6 +604,7 @@
     },
     {
      "name": "天使祝福",
+     "enabled": false,
      "use": "support",
      "duration": 200.0,
      "icon": "ui_templates/bishop_bless_buff.png",
@@ -610,6 +612,7 @@
     },
     {
      "name": "魔心防禦",
+     "enabled": true,
      "use": "self",
      "duration": 600.0,
      "icon": "ui_templates/bishop_magic_buff.png",
